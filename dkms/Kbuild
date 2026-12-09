@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# OV9234 IR sensor driver + Ubuntu's ipu-bridge and intel-ipu6-isys with the
+# patches in patches/ applied (work/ is created by prepare.sh).
+obj-m += ov9234.o
+obj-m += work/

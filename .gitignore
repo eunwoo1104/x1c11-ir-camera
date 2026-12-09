@@ -1,0 +1,26 @@
+# Personal data: raw IR captures contain face images
+captures/
+
+# Local development
+.venv/
+build/
+__pycache__/
+*.pyc
+
+# Third-party material kept locally for reference only
+vendor/
+reference/
+
+# Downloaded by tools/fetch-models.sh (see models/README.md)
+models/*.onnx
+
+# DKMS build output
+dkms/work/
+*.o
+*.ko
+*.ko.zst
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order

@@ -1,0 +1,29 @@
+[Unit]
+Description=X1 Carbon Gen 11 IR face authentication (OV9234 + LM3643)
+After=v4l2-relayd.service systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/local/libexec/x1c11-ir/x1c11-ir-led off
+ExecStart=/usr/local/libexec/x1c11-ir/x1c11-face-authd
+ExecStopPost=-/usr/local/libexec/x1c11-ir/x1c11-ir-led off
+Restart=on-failure
+RestartSec=2
+Nice=-5
+RuntimeDirectory=x1c11-ir
+RuntimeDirectoryMode=0755
+StateDirectory=x1c11-ir
+StateDirectoryMode=0700
+# Hardening: needs root for /dev/video*, /dev/media0, /dev/v4l-subdev*, /dev/i2c-*
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

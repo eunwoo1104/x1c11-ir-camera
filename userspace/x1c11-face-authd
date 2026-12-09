@@ -1,0 +1,278 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# x1c11-face-authd: root service for IR face login on the ThinkPad X1 Carbon Gen 11
+# (OV9234 IR sensor + LM3643 illuminator). Adapted from ipu6-ir-face's cloc-face-authd:
+# same capture path and illuminator-blink liveness check; recognition uses OpenCV
+# YuNet + SFace instead of dlib.
+#
+# Protocol on /run/x1c11-ir/face.sock, one line per connection:
+#   AUTH <user>            -> "OK ..." | "FAIL <reason>"
+#   ENROLL <user> [label]  (root only)
+#   LIST <user> / CLEAR <user>   (root, or the user about themself for LIST)
+import json, os, pwd, socket, struct, subprocess, sys, threading, time
+
+sys.path.insert(0, "/usr/local/lib/x1c11-ir")
+import numpy as np  # noqa: E402
+import irface, irled  # noqa: E402
+
+CFG = {
+	"MODEL_DIR": "/usr/local/share/x1c11-ir/models",
+	"DB_DIR": "/var/lib/x1c11-ir/faces",
+	"SOCKET": "/run/x1c11-ir/face.sock",
+	"CSI_ENTITY": "Intel IPU6 CSI2 0",
+	"CAPTURE_ENTITY": "Intel IPU6 ISYS Capture 0",
+	"MBUS_FORMAT": "Y10_1X10/644x364",
+	"LED_ACPI": "INT347D",
+	"LED_I2C_ADDR": "0x63",
+	"LED_TORCH_CODE": "0x3F",
+	"MATCH_THRESHOLD": str(irface.MATCH_THRESHOLD),
+	"AUTH_DEADLINE": "4.0",
+	"ENROLL_SAMPLES": "5",
+	# Liveness on raw 10-bit values, emitter on minus off (see REVIEW.md / README.md)
+	"LV_DFACE": "15.0",
+	"LV_DRATIO": "1.8",
+	"LV_RELSTD": "0.20",
+}
+try:
+	for line in open(os.environ.get("X1C11_IR_CONF", "/etc/x1c11-ir.conf")):
+		line = line.strip()
+		if line and not line.startswith("#") and "=" in line:
+			k, v = line.split("=", 1)
+			CFG[k.strip()] = v.strip().strip('"')
+except OSError:
+	pass
+
+THRESHOLD = float(CFG["MATCH_THRESHOLD"])
+DEADLINE = float(CFG["AUTH_DEADLINE"])
+LV_DFACE, LV_DRATIO, LV_RELSTD = float(CFG["LV_DFACE"]), float(CFG["LV_DRATIO"]), float(CFG["LV_RELSTD"])
+
+
+def log(**kv):
+	print(json.dumps(kv), flush=True)
+
+
+def sh(*args):
+	return subprocess.run(args, capture_output=True, text=True, timeout=5)
+
+
+class Camera:
+	"""Links CSI2 0 -> ISYS Capture 0, streams raw Y10 frames; latest frame kept by a reader thread."""
+
+	def __enter__(self):
+		csi, cap = CFG["CSI_ENTITY"], CFG["CAPTURE_ENTITY"]
+		sensor = next((l.split(":", 1)[1].split("(")[0].strip() for l in sh("media-ctl", "-p").stdout.splitlines()
+			       if l.startswith("- entity") and "ov9234" in l), None)
+		if not sensor:
+			raise RuntimeError("no-sensor")
+		self.node = sh("media-ctl", "-e", cap).stdout.strip()
+		sh("media-ctl", "-l", f'"{csi}":1 -> "{cap}":0 [1]')
+		sh("media-ctl", "-V", f'"{sensor}":0 [fmt:{CFG["MBUS_FORMAT"]} field:none]')
+		sh("media-ctl", "-V", f'"{csi}":0/0 [fmt:{CFG["MBUS_FORMAT"]} field:none]')
+		sh("v4l2-ctl", "-d", self.node, f"--set-fmt-video=width={irface.W},height={irface.H},pixelformat=Y10 ")
+		self.proc = subprocess.Popen(["v4l2-ctl", "-d", self.node, "--stream-mmap=4", "--stream-count=600", "--stream-to=-"],
+					     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+		self.seq, self.raw, self.cond = 0, None, threading.Condition()
+		threading.Thread(target=self._reader, daemon=True).start()
+		return self
+
+	def _reader(self):
+		buf = bytearray(irface.FRAME_BYTES)
+		mv = memoryview(buf)
+		while True:
+			got = 0
+			while got < irface.FRAME_BYTES:
+				n = self.proc.stdout.readinto(mv[got:])
+				if not n:
+					return
+				got += n
+			raw = irface.raw_from_bytes(bytes(buf))
+			with self.cond:
+				self.raw, self.seq = raw, self.seq + 1
+				self.cond.notify_all()
+
+	def frame_after(self, seq, timeout=1.0):
+		with self.cond:
+			self.cond.wait_for(lambda: self.seq > seq, timeout)
+			return self.seq, self.raw
+
+	def __exit__(self, *exc):
+		try:
+			self.proc.kill()
+			self.proc.wait(2)
+		except Exception:
+			pass
+		sh("media-ctl", "-l", f'"{CFG["CSI_ENTITY"]}":1 -> "{CFG["CAPTURE_ENTITY"]}":0 [0]')
+
+
+def db_path(user):
+	return os.path.join(CFG["DB_DIR"], f"{user}.npz")
+
+
+def db_load(user):
+	try:
+		with np.load(db_path(user), allow_pickle=False) as z:
+			return z["emb"], list(z["label"])
+	except (OSError, KeyError, ValueError):
+		return np.zeros((0, 128), np.float32), []
+
+
+def db_save(user, emb, labels):
+	os.makedirs(CFG["DB_DIR"], mode=0o700, exist_ok=True)
+	tmp = db_path(user) + ".tmp.npz"
+	np.savez(tmp, emb=emb.astype(np.float32), label=np.array(labels, dtype=str))
+	os.chmod(tmp, 0o600)
+	os.replace(tmp, db_path(user))
+
+
+def liveness(cam, led, seq, face):
+	"""Blink the emitter: the face must brighten far more than the background and show 3-D shading."""
+	def settle(n):
+		nonlocal seq
+		acc = []
+		for _ in range(n):
+			seq, fr = cam.frame_after(seq)
+			acc.append(fr.astype(np.float32))
+		return np.mean(acc[-2:], axis=0)
+	led.off(); off = settle(4)
+	led.on(); on = settle(4)
+	x, y, w, h = [max(0, int(v)) for v in face[:4]]
+	d = on - off
+	mask = np.ones(d.shape, bool); mask[y:y + h, x:x + w] = False
+	dface = float(d[y:y + h, x:x + w].mean()); dbg = float(d[mask].mean())
+	relstd = float(d[y:y + h, x:x + w].std() / max(1.0, dface))
+	m = {"dface": round(dface, 1), "dbg": round(dbg, 1), "dratio": round(dface / max(1.0, dbg), 2), "relstd": round(relstd, 2)}
+	return (dface >= LV_DFACE and dface / max(1.0, dbg) >= LV_DRATIO and relstd >= LV_RELSTD), m, seq
+
+
+def session(user, enroll=False, label=""):
+	t0 = time.time()
+	info = {"event": "enroll" if enroll else "auth", "user": user}
+	emb_db, labels = db_load(user)
+	if not enroll and len(emb_db) == 0:
+		return False, "no-model", info
+	led = irled.LM3643(CFG["LED_ACPI"], int(CFG["LED_I2C_ADDR"], 16), int(CFG["LED_TORCH_CODE"], 16))
+	try:
+		with Camera() as cam:
+			# Light the emitter only once the sensor is actually streaming (~0.7 s after
+			# the request); before that it would glow for nothing.
+			seq, raw = cam.frame_after(0, 2.0)
+			if raw is None:
+				return False, "no-frames", info
+			info["first_frame_ms"] = int((time.time() - t0) * 1000)
+			led.on()
+			for _ in range(2):  # frames already exposed without the emitter
+				seq, raw = cam.frame_after(seq)
+			best, frames, samples = -1.0, 0, []
+			limit = DEADLINE * (2 if enroll else 1)
+			while time.time() - t0 < limit:
+				seq, raw = cam.frame_after(seq)
+				frames += 1
+				face = ENGINE.detect(raw)
+				if face is None:
+					continue
+				emb = ENGINE.embed(raw, face)
+				if enroll:
+					if not samples or frames % 3 == 0:
+						samples.append(emb)
+					if len(samples) < int(CFG["ENROLL_SAMPLES"]):
+						continue
+					ok, m, seq = liveness(cam, led, seq, face)
+					info.update(m)
+					if not ok:
+						return False, "liveness-fail", info
+					emb_db = np.vstack([emb_db, np.array(samples)])
+					labels += [label or "ir"] * len(samples)
+					db_save(user, emb_db, labels)
+					info["samples"] = len(emb_db)
+					return True, "enrolled", info
+				sim = max(ENGINE.match(emb, e) for e in emb_db)
+				best = max(best, sim)
+				if sim < THRESHOLD:
+					continue
+				info["similarity"] = round(sim, 3)
+				info["match_ms"] = int((time.time() - t0) * 1000)
+				ok, m, seq = liveness(cam, led, seq, face)
+				info.update(m)
+				return (True, "ok", info) if ok else (False, "liveness-fail", info)
+			info.update(frames=frames, best=round(best, 3))
+			return False, ("no-face" if best < 0 else "no-match") if not enroll else "no-face", info
+	finally:
+		try:
+			led.off()
+		except Exception:
+			pass
+		info["ms"] = int((time.time() - t0) * 1000)
+
+
+def handle(conn):
+	conn.settimeout(2)
+	_pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+	parts = conn.recv(256).decode(errors="replace").strip().split(" ", 2)
+	cmd, user = parts[0], (parts[1] if len(parts) > 1 else "")
+	try:
+		target = pwd.getpwnam(user).pw_uid
+	except KeyError:
+		return "FAIL unknown-user"
+	if uid != 0 and uid != target:
+		return "FAIL not-permitted"          # a caller may only ask about itself; root (sudo, gdm, polkit) about anyone
+	if cmd == "LIST":
+		_, labels = db_load(user)
+		return f"OK {len(labels)} samples"
+	if cmd in ("ENROLL", "CLEAR") and uid != 0:
+		return "FAIL root-only"
+	if cmd == "CLEAR":
+		try:
+			os.unlink(db_path(user))
+		except FileNotFoundError:
+			pass
+		log(event="clear", user=user)
+		return "OK cleared"
+	if cmd not in ("AUTH", "ENROLL"):
+		return "FAIL bad-command"
+	if not BUSY.acquire(timeout=0.1):
+		return "FAIL busy"
+	try:
+		conn.settimeout(None)
+		try:
+			ok, why, info = session(user, enroll=(cmd == "ENROLL"), label=(parts[2] if len(parts) > 2 else ""))
+		except Exception as e:  # camera / I2C trouble must never crash the service
+			ok, why, info = False, f"error:{type(e).__name__}:{str(e)[:60]}", {"event": cmd.lower(), "user": user}
+		info["result"] = why
+		log(**info)
+		return ("OK " if ok else "FAIL ") + why
+	finally:
+		BUSY.release()
+
+
+ENGINE = irface.Engine(CFG["MODEL_DIR"])
+BUSY = threading.Lock()
+
+
+def main():
+	sock = CFG["SOCKET"]
+	os.makedirs(os.path.dirname(sock), exist_ok=True)
+	try:
+		os.unlink(sock)
+	except FileNotFoundError:
+		pass
+	srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+	srv.bind(sock)
+	os.chmod(sock, 0o666)
+	srv.listen(4)
+	log(event="start", threshold=THRESHOLD)
+	while True:
+		conn, _ = srv.accept()
+		try:
+			reply = handle(conn)
+			conn.sendall((reply + "\n").encode())
+		except Exception as e:
+			try:
+				conn.sendall(f"FAIL error {str(e)[:60]}\n".encode())
+			except Exception:
+				pass
+		finally:
+			conn.close()
+
+
+if __name__ == "__main__":
+	main()

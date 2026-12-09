@@ -1,0 +1,6 @@
+Name: IR face authentication (X1 Carbon Gen 11; falls through to fingerprint/password)
+Default: no
+Priority: 520
+Auth-Type: Primary
+Auth:
+	[success=end default=ignore]	pam_exec.so quiet /usr/local/bin/x1c11-face

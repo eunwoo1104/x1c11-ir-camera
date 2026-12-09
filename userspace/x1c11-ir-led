@@ -1,0 +1,17 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# x1c11-ir-led on|off|status — manual control of the LM3643 IR illuminator (root).
+# The service runs "off" before start and after stop, so a crash never leaves it lit.
+import sys
+sys.path.insert(0, "/usr/local/lib/x1c11-ir")
+import irled  # noqa: E402
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+led = irled.LM3643()
+if cmd == "on":
+	led.on()
+elif cmd == "off":
+	led.off()
+elif cmd != "status":
+	sys.exit("usage: x1c11-ir-led on|off|status")
+print(" ".join(f"{k}={v:#04x}" for k, v in led.status().items()))

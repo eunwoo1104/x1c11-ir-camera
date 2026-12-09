@@ -1,0 +1,90 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# x1c11-face: PAM client (via pam_exec) and command-line tool for x1c11-face-authd.
+#   (pam_exec)                 authenticate PAM_USER; exit 0 only on success
+#   x1c11-face test            try to authenticate yourself and print the result
+#   sudo x1c11-face enroll [USER] [LABEL]   add face samples (look at the screen)
+#   x1c11-face list [USER]     sudo x1c11-face clear USER
+import os, pwd, socket, sys, syslog
+
+SOCK = "/run/x1c11-ir/face.sock"
+LOCAL_HOSTS = {"", "localhost", "127.0.0.1", "::1", socket.gethostname()}
+
+
+def note(msg):
+	syslog.openlog("x1c11-face", 0, syslog.LOG_AUTHPRIV)
+	syslog.syslog(syslog.LOG_INFO, msg)
+
+
+def ask(line, timeout=8.0):
+	s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+	s.settimeout(timeout)
+	s.connect(SOCK)
+	s.sendall(line.encode() + b"\n")
+	reply = s.recv(256).decode().strip()
+	s.close()
+	return reply
+
+
+def skip_reason():
+	"""Situations where the camera must not be used: remote sessions, closed lid."""
+	# sudo sets PAM_RHOST to the local hostname, so only a different host means remote.
+	if os.environ.get("PAM_RHOST", "") not in LOCAL_HOSTS:
+		return "remote"
+	try:  # sudo/su started from an SSH session (exact names: zsh themes export e.g. _P9K_SSH_TTY)
+		env = dict(v.split(b"=", 1) for v in open(f"/proc/{os.getppid()}/environ", "rb").read().split(b"\0") if b"=" in v)
+		if env.get(b"SSH_CONNECTION") or env.get(b"SSH_TTY"):
+			return "ssh"
+	except OSError:
+		pass
+	try:
+		for d in os.listdir("/proc/acpi/button/lid"):
+			if "closed" in open(f"/proc/acpi/button/lid/{d}/state").read():
+				return "lid-closed"
+	except OSError:
+		pass
+	return None
+
+
+def pam():
+	user = os.environ.get("PAM_USER", "")
+	service = os.environ.get("PAM_SERVICE", "?")
+	if not user or os.environ.get("PAM_TYPE", "auth") != "auth":
+		return 1
+	why = skip_reason()
+	if why:
+		note(f"skip {service} for {user}: {why}")
+		return 1
+	try:
+		r = ask(f"AUTH {user}")
+	except Exception as e:
+		note(f"{service} for {user}: daemon unreachable ({type(e).__name__})")
+		return 1
+	note(f"{service} for {user}: {r}")
+	return 0 if r.startswith("OK") else 1
+
+
+def main(argv):
+	if "PAM_TYPE" in os.environ:
+		return pam()
+	me = pwd.getpwuid(os.getuid()).pw_name
+	cmd = argv[1] if len(argv) > 1 else "help"
+	if cmd == "test":
+		r = ask(f"AUTH {me}")
+	elif cmd == "enroll":
+		user = argv[2] if len(argv) > 2 else os.environ.get("SUDO_USER", me)
+		print(f"enrolling {user}: look at the screen…")
+		r = ask(f"ENROLL {user} {argv[3] if len(argv) > 3 else 'ir'}", timeout=15.0)
+	elif cmd == "list":
+		r = ask(f"LIST {argv[2] if len(argv) > 2 else me}")
+	elif cmd == "clear" and len(argv) > 2:
+		r = ask(f"CLEAR {argv[2]}")
+	else:
+		print(__doc__ or "usage: x1c11-face test | enroll [USER] [LABEL] | list [USER] | clear USER")
+		return 2
+	print(r)
+	return 0 if r.startswith("OK") else 1
+
+
+if __name__ == "__main__":
+	sys.exit(main(sys.argv))
