@@ -63,16 +63,34 @@ a real face must brighten much more than the background and show 3-D shading (li
   Windows driver, and is switched off before and after the service runs.
 
 ## Install
-Requirements: ThinkPad X1 Carbon Gen 11 with the IR camera option, Ubuntu 26.04, a
-kernel with a snapshot in `dkms/src/`, its `linux-headers`, and Secure Boot MOK set up for
-DKMS (the Ubuntu default).
+Requirements: ThinkPad X1 Carbon Gen 11 with the IR camera option, Ubuntu 26.04 and
+the matching `linux-headers`. The steps below are also the checklist after a fresh install.
 
-**1. Kernel modules**
+**0. RGB webcam first.** The IR side needs the same IPU6 stack. On the tested machine the
+Intel camera HAL came from Lenovo's OEM archive (component `sutton`), the rest from Ubuntu:
+```bash
+sudo apt install ubuntu-oem-keyring
+sudo add-apt-repository "deb http://lenovo.archive.canonical.com/ resolute sutton"
+sudo ubuntu-drivers install                # here: libcamhal-ipu6ep, intel-ipu6-dkms, …
+sudo apt install linux-modules-ipu6-generic-hwe-26.04 v4l2-relayd gstreamer1.0-icamera v4l-utils
+sudo tools/rgb-fhd.sh                      # optional: 1920x1080 instead of 1280x720 (revert: rgb-fhd.sh revert)
+```
+Check that the webcam shows a picture before going on.
+
+**1. Kernel modules.** The repository only carries sources for the kernels listed in
+`dkms/src/`; add yours first if it is missing (no root needed):
 ```bash
 sudo apt install dkms
-tools/verify-build.sh                      # optional, no root: proves the snapshot matches your kernel
+ls dkms/src/; uname -r
+tools/import-ubuntu-src.sh "$(uname -r | sed 's/-generic$//')"   # only if your kernel is not listed
+tools/verify-build.sh                      # no root: proves the snapshot matches your kernel
 sudo tools/dkms-install.sh install
 ```
+With Secure Boot, the first DKMS install on a fresh system creates a signing key (MOK) and
+asks for a one-time password; at the next boot choose **Enroll MOK** in the blue MOK
+manager and enter it, or the modules will not load. If a patch in `dkms/patches/` has been
+merged into your kernel, `prepare.sh` skips it; if it conflicts, the build stops and that
+kernel keeps its stock modules.
 **2. Keep IPU6 out of the initramfs**
 ```bash
 sudo install -m644 system/dracut/90-x1c11-no-ipu6.conf /etc/dracut.conf.d/
@@ -97,6 +115,7 @@ Logs, with similarity and liveness values for every attempt:
 journalctl -b -t x1c11-face -t x1c11-face-authd -n 20
 ```
 Settings (threshold, timeout, illuminator current, liveness limits): `/etc/x1c11-ir.conf`.
+Enrolled faces live in `/var/lib/x1c11-ir/` and are lost on reinstall; just enroll again.
 
 ## When a new kernel arrives
 ```bash
@@ -127,6 +146,8 @@ detection, recognition and the whole service session on recorded captures
 (needs `opencv-python-headless==4.10.*` and `numpy`).
 
 ## Changelog
+- DKMS 0.1.2: `prepare.sh` skips patches already merged into the kernel source and stops with a clear
+  message on conflicts; `tools/rgb-fhd.sh`; fresh-install checklist in this README.
 - DKMS 0.1.1: `ov9234` waits (`-EPROBE_DEFER`) for ipu-bridge's fwnode endpoint instead of
   failing for good when IPU6 probes late.
 - userspace: illuminator is switched on only after the first frame arrives (saves ~0.7 s of glow).

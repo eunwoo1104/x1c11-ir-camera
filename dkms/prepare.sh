@@ -32,7 +32,15 @@ cp kbuild/Makefile.ipu6 work/ipu6/Makefile
 if [ "${2:-}" != "--pristine" ]; then
 	for p in patches/*.patch; do
 		# patch paths are a/drivers/media/pci/intel/...; work/ mirrors .../intel/
-		patch -d work -p5 --forward --quiet < "$p"
+		if patch -d work -p5 -R --dry-run --fuzz=0 --force --quiet < "$p" >/dev/null 2>&1; then
+			# The patch was merged into this kernel's source: nothing to do. The
+			# rebuilt module is then identical to stock, and ov9234 still builds.
+			echo "x1c11-ir-camera: $(basename "$p") already in $src, skipped"
+		elif ! patch -d work -p5 --forward --fuzz=0 --quiet < "$p"; then
+			echo "x1c11-ir-camera: $(basename "$p") does not apply to $src." >&2
+			echo "x1c11-ir-camera: the kernel may carry a different fix; check the upstream source and update patches/." >&2
+			exit 1
+		fi
 	done
 fi
 echo "x1c11-ir-camera: prepared work/ from $src${2:+ ($2)}"
