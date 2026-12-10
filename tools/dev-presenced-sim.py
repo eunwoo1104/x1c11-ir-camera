@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Replay recordings made by tools/dev-presence-probe.sh through x1c11-presenced's decision
-# logic (no hardware, no root): prints when it would dim, undim or lock.
+# logic (no hardware, no root): prints when it would lock, dim, undim or wake the lock screen
+# ("wake" is listed for every "somebody appeared"; the service only acts on it while locked).
 # usage: tools/dev-presenced-sim.py [--lock-delay S] [--dim-delay S] build/presence-probe-<time> ...
 import glob, importlib.machinery, importlib.util, os, re, struct, sys, time
 

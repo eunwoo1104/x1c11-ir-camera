@@ -11,29 +11,32 @@
 #   - lock when "there -> left" was reported while the chip could see, and neither the chip
 #     nor keyboard/mouse showed anybody for LOCK_DELAY seconds;
 #   - whenever the chip cannot see (value 2) nothing is done at all: its "left" is not real then;
-#   - optional: dim the screen while somebody is there but not looking at it.
+#   - optional: dim the screen while somebody is there but not looking at it;
+#   - when somebody appears in front of a locked session, wake the screen and bring up the
+#     unlock prompt (which starts face login) by tapping Left Ctrl on a virtual keyboard.
 # Input devices are only opened while a countdown is running, and only to notice that
 # something was pressed or moved; the events themselves are discarded unread.
 #
 # Control socket /run/x1c11-presence/control.sock (client: x1c11-presence), one line per
 # connection, answered with one JSON line:
-#   STATUS | ON | OFF | LOCK on|off | DIM on|off | PAUSE <minutes> | RESUME
+#   STATUS | ON | OFF | LOCK on|off | DIM on|off | WAKE on|off | PAUSE <minutes> | RESUME
 # Allowed for root and for the user of the active local session on seat0; refused for
 # remote (SSH) sessions. The switches are kept in /var/lib/x1c11-presence/state.json.
-# While off, paused, or with both lock and dim off, the sensors are really disabled
+# While off, paused, or with lock, dim and wake all off, the sensors are really disabled
 # (enable_sensor=0, devices closed): the chip then reports nothing.
-import glob, json, os, re, select, signal, socket, struct, subprocess, sys, time
+import fcntl, glob, json, os, re, select, signal, socket, struct, subprocess, sys, time
 
 CFG = {
 	"SOCKET": "/run/x1c11-presence/control.sock",
 	"STATE": "/var/lib/x1c11-presence/state.json",
-	# The next two are only the defaults until "x1c11-presence lock|dim on|off" is used.
+	# LOCK, DIM and WAKE are only the defaults until "x1c11-presence lock|dim|wake on|off" is used.
 	"LOCK": "1",              # 1 = lock the session when the user leaves
 	"LOCK_DELAY": "10",       # seconds without the user (chip and input) before locking
 	"LOCK_EXTERNAL": "0",     # 1 = also lock while an external display is connected
 	"DIM": "0",               # 1 = dim the screen while the user looks away
 	"DIM_DELAY": "5",         # seconds of looking away (and no input) before dimming
 	"DIM_PERCENT": "1",       # backlight level while dimmed, percent of maximum
+	"WAKE": "1",              # 1 = wake the locked screen and show the unlock prompt when the user returns
 }
 try:
 	for line in open(os.environ.get("X1C11_PRESENCE_CONF", "/etc/x1c11-presence.conf")):
@@ -73,6 +76,7 @@ class Engine:
 		self.away_since = None   # start of a dim countdown
 		self.last_input = 0.0
 		self.dimmed, self.dimmed_at = False, 0.0
+		self.arrived = False     # somebody just appeared (for waking a locked screen)
 
 	def on_avail(self, now, value):
 		if value not in (1, 2):         # 0 while the sensor starts up: nothing learned
@@ -93,6 +97,8 @@ class Engine:
 			self.left_since = now
 		if present:
 			self.left_since = None
+			if self.present is not True and self.see is True:
+				self.arrived = True
 		if away and not self.away and self.see is True:
 			self.away_since = now
 		if not away:
@@ -116,8 +122,11 @@ class Engine:
 		return min(out) if out else None
 
 	def poll(self, now):
-		"""Returns the actions that are due: "undim", "dim", "lock" (in that order)."""
+		"""Returns the actions that are due: "wake", "undim", "dim", "lock" (in that order)."""
 		actions = []
+		if self.arrived:
+			self.arrived = False
+			actions.append("wake")
 		if self.dimmed and (self.away_since is None or self.last_input >= self.dimmed_at):
 			self.dimmed = False
 			actions.append("undim")
@@ -264,6 +273,34 @@ class Backlight:
 		self.saved = None
 
 
+def tap_key(code=29, taps=2):
+	"""Taps a key (default Left Ctrl) on a short-lived virtual keyboard.
+
+	On GNOME's lock screen any key except Shift/Caps Lock wakes the display and replaces the
+	clock with the unlock prompt, which starts PAM and with it face login; Left Ctrl types
+	nothing. Two taps, because the first one may only wake a blanked display."""
+	EV_SYN, EV_KEY = 0, 1
+	fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+	try:
+		fcntl.ioctl(fd, 0x40045564, EV_KEY)             # UI_SET_EVBIT
+		fcntl.ioctl(fd, 0x40045565, code)               # UI_SET_KEYBIT
+		setup = struct.pack("<HHHH80sI", 0x06, 0x1, 0x1, 1, b"x1c11-presence wake key", 0)
+		fcntl.ioctl(fd, 0x405c5503, setup)              # UI_DEV_SETUP
+		fcntl.ioctl(fd, 0x5501)                         # UI_DEV_CREATE
+		time.sleep(1.0)                                 # let the compositor pick the device up
+		event = lambda etype, ecode, value: os.write(fd, struct.pack("<qqHHi", 0, 0, etype, ecode, value))
+		for i in range(taps):
+			if i:
+				time.sleep(0.6)
+			for value in (1, 0):
+				event(EV_KEY, code, value)
+				event(EV_SYN, 0, 0)
+		time.sleep(0.3)
+		fcntl.ioctl(fd, 0x5502)                         # UI_DEV_DESTROY
+	finally:
+		os.close(fd)
+
+
 def run(*args):
 	try:
 		return subprocess.run(args, capture_output=True, text=True, timeout=5).stdout
@@ -311,7 +348,9 @@ class Daemon:
 	def __init__(self, dry):
 		self.dry = dry
 		self.lock_external = CFG["LOCK_EXTERNAL"] == "1"
-		self.state = {"enabled": True, "lock": CFG["LOCK"] == "1", "dim": CFG["DIM"] == "1", "pause_until": 0.0}
+		self.state = {"enabled": True, "lock": CFG["LOCK"] == "1", "dim": CFG["DIM"] == "1",
+			      "wake": CFG["WAKE"] == "1", "pause_until": 0.0}
+		self.last_wake = 0.0
 		try:
 			saved = json.load(open(CFG["STATE"]))
 			self.state.update({k: type(self.state[k])(saved[k]) for k in self.state if k in saved})
@@ -341,7 +380,8 @@ class Daemon:
 
 	def wanted(self):
 		"""Should the sensors run at all?"""
-		return self.state["enabled"] and (self.state["lock"] or self.state["dim"]) and not self.paused()
+		return (self.state["enabled"] and (self.state["lock"] or self.state["dim"] or self.state["wake"])
+			and not self.paused())
 
 	def save(self):
 		path = CFG["STATE"]
@@ -404,6 +444,7 @@ class Daemon:
 	def status(self):
 		e = self.eng
 		return {"enabled": self.state["enabled"], "lock": self.state["lock"], "dim": self.state["dim"],
+			"wake": self.state["wake"],
 			"pause_until": self.state["pause_until"] if self.paused() else 0,
 			"sensors": bool(self.leave), "see": e.see, "present": e.present, "away": e.away,
 			"dimmed": e.dimmed, "error": self.error}
@@ -418,7 +459,7 @@ class Daemon:
 			self.state["enabled"] = cmd == "ON"
 			if cmd == "ON":
 				self.state["pause_until"] = 0.0
-		elif cmd in ("LOCK", "DIM") and arg in ("on", "off"):
+		elif cmd in ("LOCK", "DIM", "WAKE") and arg in ("on", "off"):
 			self.state[cmd.lower()] = arg == "on"
 		elif cmd == "PAUSE" and arg.isdigit() and 1 <= int(arg) <= 1440:
 			self.state["pause_until"] = time.time() + int(arg) * 60
@@ -454,7 +495,20 @@ class Daemon:
 
 	# --- actions ----------------------------------------------------------------------
 	def act(self, action):
-		if action == "dim":
+		if action == "wake":
+			# Only for a locked session, and not again right away (the taps themselves, or a
+			# failed face login with the user still standing there, must not retrigger it).
+			now = time.monotonic()
+			session = active_session() if self.state["wake"] and now - self.last_wake > 15.0 else None
+			if session and session["locked"]:
+				self.last_wake = now
+				log(event="wake", session=session["id"])
+				if not self.dry:
+					try:
+						tap_key()
+					except OSError as e:
+						log(event="wake-failed", error=str(e))
+		elif action == "dim":
 			log(event="dim")
 			if not self.dry:
 				self.backlight.dim()

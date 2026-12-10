@@ -13,8 +13,8 @@ here and is independent of the rest.
 
 > **Status:** works on one machine (21HM, Ubuntu 26.04, kernels 7.0.0-44 and
 > 7.0.0-48). It replaces two IPU6 kernel modules and adds a PAM module that can
-> unlock `sudo`; the optional presence service can lock your session and reads input devices for
-> activity. Read [Security](#security) first. No warranty.
+> unlock `sudo`; the optional presence service can lock your session, watches input devices for
+> activity and taps a key on the lock screen. Read [Security](#security) first. No warranty.
 > Not affiliated with Lenovo, Intel, Microsoft or Canonical.
 
 > **AI-assisted:** this project was built with [Claude Code](https://claude.com/claude-code),
@@ -51,7 +51,7 @@ Presence auto-lock needs the vision chip's sensors ("Lenovo leave sense", "Lenov
 | IR illuminator (LM3643) | torch mode during face login only |
 | Face login | `sudo`, `su`, GDM login and lock screen, polkit — same places as fingerprint (`common-auth`); falls through to fingerprint, then password |
 | Typical unlock time | 1.5–1.8 s (about 0.7 s is sensor start-up) |
-| Presence auto-lock | locks about 13 s after you walk away (vision chip, no camera LED); optional dimming while you look away |
+| Presence auto-lock | locks about 13 s after you walk away (vision chip, no camera LED); wakes the locked screen and starts face login when you come back (unlocked about 3 s after the chip sees you); optional dimming while you look away |
 
 ## How it works
 **Kernel (`dkms/`).** The IR sensor is a one-lane CSI-2 sensor on IPU6 MCD PHY port B.
@@ -80,7 +80,9 @@ as HID custom sensors; Linux already binds them (`hid_sensor_custom`), they only
 enabled. A root service reads two of them: "Lenovo leave sense" (somebody there / left / not
 looking at the screen) and "Lenovo availability" (1 = the chip can see, 2 = it cannot). It locks
 the session when the chip saw you leave and neither the chip nor keyboard/mouse showed anybody for
-`LOCK_DELAY` seconds. With the shutter closed or in a dark room the chip cannot see
+`LOCK_DELAY` seconds. When it sees somebody appear in front of a locked session, it taps Left Ctrl
+on a short-lived virtual keyboard: GNOME's lock screen then wakes the display and shows the unlock
+prompt, which starts PAM and with it face login. With the shutter closed or in a dark room the chip cannot see
 (value 2) and reports "left" anyway, so in that state the service does nothing at all and the
 normal idle lock of the desktop applies. Measurements and report layout:
 [docs/computer-vision-research.ko.md](docs/computer-vision-research.ko.md) (Korean).
@@ -99,6 +101,11 @@ normal idle lock of the desktop applies. Measurements and report layout:
   Only a few status bytes reach the computer, no images; `x1c11-presence off` (or the panel
   toggle, or stopping the service) really disables the sensors, and the shutter blocks the chip like any camera. It is a convenience: it does
   not lock in the dark, with the shutter closed, or (by default) with an external display.
+- Wake on return reacts to *anybody* the chip sees, not only you: the screen lights up, the IR
+  illuminator runs for a face check, and the password prompt is shown if that fails. It never
+  unlocks by itself; unlocking is still face, fingerprint or password through PAM.
+- To wake the lock screen the presence service creates a virtual keyboard for about two seconds and
+  taps Left Ctrl on it; it registers no other key and the device is removed again right away.
 - While a lock or dim countdown runs, the presence service opens the input devices as root to notice
   that *something* was pressed or moved; the events are discarded unread and nothing is stored.
 - The illuminator runs at torch code 0x3F (~89 mA), below the ~360 mA flash pulses of the
@@ -164,13 +171,19 @@ only works with the computer-vision camera option)
 ```bash
 sudo tools/presence-install.sh install
 tools/presence-install.sh extension        # optional GNOME quick-settings toggle; as your user, no sudo
-journalctl -b -t x1c11-presenced -f        # walk away: "leave", then "lock" after the delay
+journalctl -b -t x1c11-presenced -f        # walk away: "leave", then "lock"; come back: "leave" (present 1), "wake"
 ```
+Log events: `avail` (1 = the chip can see, 2 = it cannot), `leave` (`present`, `away` = not looking),
+`lock` / `lock-skipped` (with the reason), `wake`, `dim` / `undim`, `command` (a switch was changed).
+Locking goes through logind and should work on any desktop; waking the lock screen and the panel
+toggle were only tested with GNOME Shell 50 on Wayland.
+
 Switch it without sudo (active local user only, not over SSH), from the panel toggle or:
 ```bash
 x1c11-presence                             # status: what is on, what the chip reports
 x1c11-presence off | on                    # off really disables the sensors
 x1c11-presence lock on|off                 # lock when you leave
+x1c11-presence wake on|off                 # wake the locked screen and show the unlock prompt when you return
 x1c11-presence dim on|off                  # dim while you look away (head turned or raised;
                                            # looking down and eyes-only glances are not detected)
 x1c11-presence pause 30 | resume           # sensors off for 30 minutes, then back by itself
@@ -219,6 +232,7 @@ presence sensors, `tools/dev-presenced-sim.py` replays such recordings through t
 - userspace: `x1c11-presenced`, presence auto-lock and optional look-away dimming from the vision
   chip's ISH sensors, switched with `x1c11-presence` or a GNOME quick-settings toggle;
   `tools/presence-install.sh`. Settings, state and files are separate from face login.
+  Wake on return: the locked screen wakes and shows the unlock prompt when you come back.
 - userspace: liveness retries once within the deadline (head movement, glitches); the face is
   re-detected after the blink and must not have moved (IoU); logs now include absolute face and
   background brightness, face width and saturation for every blink.

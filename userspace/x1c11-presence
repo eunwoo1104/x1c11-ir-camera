@@ -5,6 +5,7 @@
 #   x1c11-presence on | off            everything; off really disables the sensors
 #   x1c11-presence lock on|off         lock the session when you leave
 #   x1c11-presence dim on|off          dim the screen while you look away
+#   x1c11-presence wake on|off         wake the locked screen and show the unlock prompt when you return
 #   x1c11-presence pause <minutes>     sensors off for a while, then back on by itself
 #   x1c11-presence resume              end a pause now
 # Works for root and for the user of the active local session; not over SSH.
@@ -42,7 +43,7 @@ def ask(line):
 
 def describe(st):
 	onoff = lambda b: "on" if b else "off"
-	lines = [f"presence detection: {onoff(st['enabled'])}   (auto-lock {onoff(st['lock'])}, look-away dimming {onoff(st['dim'])})"]
+	lines = [f"presence detection: {onoff(st['enabled'])}   (auto-lock {onoff(st['lock'])}, look-away dimming {onoff(st['dim'])}, wake on return {onoff(st.get('wake'))})"]
 	if st["pause_until"]:
 		lines.append("paused until " + time.strftime("%H:%M", time.localtime(st["pause_until"])))
 	if st.get("error"):
@@ -69,8 +70,8 @@ def main():
 	as_json = "--json" in args
 	args = [a for a in args if a != "--json"]
 	cmd = args[0].lower() if args else "status"
-	if cmd in ("-h", "--help", "help") or cmd not in ("status", "on", "off", "lock", "dim", "pause", "resume") or len(args) > 2:
-		sys.exit("usage: x1c11-presence [status [--json]] | on | off | lock on|off | dim on|off | pause <minutes> | resume")
+	if cmd in ("-h", "--help", "help") or cmd not in ("status", "on", "off", "lock", "dim", "wake", "pause", "resume") or len(args) > 2:
+		sys.exit("usage: x1c11-presence [status [--json]] | on | off | lock on|off | dim on|off | wake on|off | pause <minutes> | resume")
 	st = ask(" ".join([cmd.upper()] + args[1:]))
 	if as_json:
 		print(json.dumps(st))
