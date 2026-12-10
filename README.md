@@ -1,23 +1,47 @@
 # x1c11-ir-camera
 
-IR camera and IR face login on Linux for the **Lenovo ThinkPad X1 Carbon Gen 11**
-(Intel IPU6 + OmniVision OV9234 IR sensor + TI LM3643 IR illuminator), packaged for
-**Ubuntu 26.04**.
+IR camera, IR face login and presence auto-lock on Linux for the **Lenovo ThinkPad X1 Carbon
+Gen 11** with the MIPI "computer vision" camera (Intel IPU6 + OmniVision OV9234 IR sensor +
+TI LM3643 IR illuminator + Lattice vision chip), packaged for **Ubuntu 26.04**.
 
 Built on [carboniste-it/ipu6-ir-face](https://github.com/carboniste-it/ipu6-ir-face),
 which found the kernel fix that makes this sensor stream. This repository repackages
 it so the kernel modules are rebuilt from **Ubuntu's own kernel source plus two
-small patches**, and adds a face-login service that needs only Ubuntu packages.
+small patches**, and adds a face-login service that needs only Ubuntu packages. The presence
+auto-lock (the laptop's "computer vision" feature) is not from that project; it was worked out
+here and is independent of the rest.
 
 > **Status:** works on one machine (21HM, Ubuntu 26.04, kernels 7.0.0-44 and
 > 7.0.0-48). It replaces two IPU6 kernel modules and adds a PAM module that can
-> unlock `sudo`. Read [Security](#security) first. No warranty.
+> unlock `sudo`; the optional presence service can lock your session and reads input devices for
+> activity. Read [Security](#security) first. No warranty.
 > Not affiliated with Lenovo, Intel, Microsoft or Canonical.
 
 > **AI-assisted:** this project was built with [Claude Code](https://claude.com/claude-code),
 > Anthropic's AI coding assistant. The review of the upstream project, the DKMS
-> repackaging, the face-login service, the scripts and this documentation were written
-> with it; every step was run and checked on the author's own laptop.
+> repackaging, the face-login service, the research into the vision chip, the presence
+> service, the scripts and this documentation were written with it; every step was run and checked on the author's own laptop.
+
+## Which camera option
+The X1 Carbon Gen 11 was sold with different cameras, and what this repository can do depends on
+the one in your machine. Everything here was developed and tested on **one** laptop, which has the
+top option: FHD RGB + IR camera on MIPI (Intel IPU6) **with "computer vision"**.
+
+| Your camera | Kernel part and IR face login (steps 1–4) | Presence auto-lock (step 5) |
+|---|---|---|
+| RGB + IR on MIPI, with computer vision | yes (tested) | yes (tested) |
+| RGB + IR hybrid (USB) | **not needed, not applicable**: reportedly works out of the box as a normal USB camera | **no**: the vision chip is not there |
+| RGB only | no IR sensor | no |
+
+This repository is for the first row. Its face-login service captures from the IPU6 sensor
+directly, so it does not work with a USB IR camera; use a generic tool such as Howdy there.
+Check what you have before installing:
+```bash
+ls /sys/bus/acpi/devices/ | grep OVTI9234      # the MIPI IR sensor this repository is for
+ls /dev/HID-SENSOR-2000e1.*.auto               # sensor-hub custom sensors (needed for step 5)
+```
+Presence auto-lock needs the vision chip's sensors ("Lenovo leave sense", "Lenovo availability");
+`tools/presence-install.sh install` checks for them and stops if they are missing.
 
 ## What works
 | | |
@@ -56,7 +80,7 @@ as HID custom sensors; Linux already binds them (`hid_sensor_custom`), they only
 enabled. A root service reads two of them: "Lenovo leave sense" (somebody there / left / not
 looking at the screen) and "Lenovo availability" (1 = the chip can see, 2 = it cannot). It locks
 the session when the chip saw you leave and neither the chip nor keyboard/mouse showed anybody for
-`PRESENCE_LOCK_DELAY` seconds. With the shutter closed or in a dark room the chip cannot see
+`LOCK_DELAY` seconds. With the shutter closed or in a dark room the chip cannot see
 (value 2) and reports "left" anyway, so in that state the service does nothing at all and the
 normal idle lock of the desktop applies. Measurements and report layout:
 [docs/computer-vision-research.ko.md](docs/computer-vision-research.ko.md) (Korean).
@@ -75,12 +99,14 @@ normal idle lock of the desktop applies. Measurements and report layout:
   Only a few status bytes reach the computer, no images; `x1c11-presence off` (or the panel
   toggle, or stopping the service) really disables the sensors, and the shutter blocks the chip like any camera. It is a convenience: it does
   not lock in the dark, with the shutter closed, or (by default) with an external display.
+- While a lock or dim countdown runs, the presence service opens the input devices as root to notice
+  that *something* was pressed or moved; the events are discarded unread and nothing is stored.
 - The illuminator runs at torch code 0x3F (~89 mA), below the ~360 mA flash pulses of the
   Windows driver, and is switched off before and after the service runs.
 
 ## Install
-Requirements: ThinkPad X1 Carbon Gen 11 with the IR camera option, Ubuntu 26.04 and
-the matching `linux-headers`. The steps below are also the checklist after a fresh install.
+Requirements: ThinkPad X1 Carbon Gen 11 with a matching camera (see [Which camera option](#which-camera-option)),
+Ubuntu 26.04 and the matching `linux-headers`. The steps below are also the checklist after a fresh install.
 
 **0. RGB webcam first.** The IR side needs the same IPU6 stack. On the tested machine the
 Intel camera HAL came from Lenovo's OEM archive (component `sutton`), the rest from Ubuntu:
@@ -133,7 +159,8 @@ journalctl -b -t x1c11-face -t x1c11-face-authd -n 20
 Settings (threshold, timeout, illuminator current, liveness limits): `/etc/x1c11-ir.conf`.
 Enrolled faces live in `/var/lib/x1c11-ir/` and are lost on reinstall; just enroll again.
 
-**5. Presence auto-lock** (optional; independent of steps 1–4, needs only the stock kernel)
+**5. Presence auto-lock** (optional; independent of steps 1–4, needs only the stock kernel, but
+only works with the computer-vision camera option)
 ```bash
 sudo tools/presence-install.sh install
 tools/presence-install.sh extension        # optional GNOME quick-settings toggle; as your user, no sudo
@@ -148,12 +175,13 @@ x1c11-presence dim on|off                  # dim while you look away (head turne
                                            # looking down and eyes-only glances are not detected)
 x1c11-presence pause 30 | resume           # sensors off for 30 minutes, then back by itself
 ```
-The switches survive reboots (`/var/lib/x1c11-ir/presence.json`). Delays and the dim level are the
-`PRESENCE_*` lines in `/etc/x1c11-ir.conf` (copy them from `userspace/x1c11-ir.conf` if your file
-predates them), then `sudo systemctl restart x1c11-presenced`. The panel toggle is written for
+The switches survive reboots (`/var/lib/x1c11-presence/state.json`). Delays and the dim level are in
+`/etc/x1c11-presence.conf`, followed by `sudo systemctl restart x1c11-presenced`. Nothing is shared
+with the face-login service: settings, state and files are separate, and either can be installed or
+removed without the other. The panel toggle is written for
 GNOME Shell 50; after installing it, log out and in once and run
 `gnome-extensions enable x1c11-presence@x1c11-ir-camera`. To try the rules without locking:
-`sudo systemctl stop x1c11-presenced; sudo /usr/local/libexec/x1c11-ir/x1c11-presenced --dry-run`.
+`sudo systemctl stop x1c11-presenced; sudo /usr/local/libexec/x1c11-presence/x1c11-presenced --dry-run`.
 
 ## When a new kernel arrives
 ```bash
@@ -165,7 +193,7 @@ sudo tools/dkms-install.sh remove && sudo tools/dkms-install.sh install
 ## Uninstall
 ```bash
 tools/presence-install.sh extension-remove # panel toggle (as your user)
-sudo tools/presence-install.sh remove      # presence auto-lock service
+sudo tools/presence-install.sh remove --purge   # presence auto-lock service, its state and settings
 sudo tools/face-install.sh remove --purge  # service, PAM entry, enrolled faces
 sudo tools/dkms-install.sh remove          # stock IPU6 modules come back after reboot
 sudo rm /etc/dracut.conf.d/90-x1c11-no-ipu6.conf && sudo dracut -f --regenerate-all
@@ -180,7 +208,7 @@ sudo rm /etc/dracut.conf.d/90-x1c11-no-ipu6.conf && sudo dracut -f --regenerate-
 | `gnome-extension/` | quick-settings toggle for the presence service |
 | `tools/` | install, verification, capture and development scripts |
 | `models/` | checksums and licenses of the downloaded models |
-| `docs/` | review of the upstream project (Korean) |
+| `docs/` | review of the upstream project and research notes on the vision chip (Korean) |
 
 Development without hardware: `tools/dev-face-test.py` and `tools/dev-authd-sim.py` run
 detection, recognition and the whole service session on recorded captures
@@ -190,8 +218,7 @@ presence sensors, `tools/dev-presenced-sim.py` replays such recordings through t
 ## Changelog
 - userspace: `x1c11-presenced`, presence auto-lock and optional look-away dimming from the vision
   chip's ISH sensors, switched with `x1c11-presence` or a GNOME quick-settings toggle;
-  `tools/presence-install.sh`; `face-install.sh remove` no longer deletes the
-  shared libexec directory.
+  `tools/presence-install.sh`. Settings, state and files are separate from face login.
 - userspace: liveness retries once within the deadline (head movement, glitches); the face is
   re-detected after the blink and must not have moved (IoU); logs now include absolute face and
   background brightness, face width and saturation for every blink.
@@ -207,6 +234,8 @@ presence sensors, `tools/dev-presenced-sim.py` replays such recordings through t
 ## Credits and licenses
 - Kernel fix, OV9234 driver and the original face-login design:
   [carboniste-it/ipu6-ir-face](https://github.com/carboniste-it/ipu6-ir-face) by Dan Person.
-- `dkms/`: GPL-2.0-only (`dkms/COPYING`). `userspace/`, `tools/`, `system/`: MIT (`LICENSE`).
+- `dkms/`: GPL-2.0-only (`dkms/COPYING`). `userspace/`, `tools/`, `system/`, `gnome-extension/`: MIT (`LICENSE`).
+- Presence auto-lock (`x1c11-presenced`, `x1c11-presence`, the GNOME extension) is original to this
+  repository; the sensor report layout was found by observation, not from vendor documentation.
 - Face models: YuNet (MIT), SFace (Apache-2.0), from the OpenCV model zoo; not redistributed here.
 - Details and provenance: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

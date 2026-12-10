@@ -59,9 +59,7 @@ remove)
 	rm -f /usr/share/pam-configs/x1c11-face
 	systemctl disable --now x1c11-face-authd.service 2>/dev/null || true
 	rm -f /etc/systemd/system/x1c11-face-authd.service /etc/modules-load.d/x1c11-ir.conf /usr/local/bin/x1c11-face
-	rm -f $LIBEXEC/x1c11-face-authd $LIBEXEC/x1c11-ir-led
-	rmdir $LIBEXEC 2>/dev/null || true   # kept if x1c11-presenced is installed
-	rm -rf $LIB $SHARE
+	rm -rf $LIB $LIBEXEC $SHARE
 	systemctl daemon-reload
 	if [ "${2:-}" = --purge ]; then rm -rf /var/lib/x1c11-ir /etc/x1c11-ir.conf; echo "purged enrolled faces and config"; fi
 	echo "removed."

@@ -26,11 +26,18 @@ are not derived from a public datasheet. Anyone upstreaming an OV9234 driver
 should re-derive them from documentation.
 
 ## Face authentication userspace — MIT
-`userspace/` is adapted from `userspace/` of
+The face-login files in `userspace/` (`x1c11-face-authd`, `x1c11-face`, `irface.py`, `irled.py`,
+`x1c11-ir-led`) are adapted from `userspace/` of
 [carboniste-it/ipu6-ir-face](https://github.com/carboniste-it/ipu6-ir-face)
 (MIT, Copyright (c) 2026 The ipu6-ir-face authors): the IR capture pipeline,
 the LM3643 illuminator register settings, and the illuminator-blink liveness
 check. Face detection and recognition were changed from dlib to OpenCV.
+
+## Presence auto-lock — MIT, original
+`userspace/x1c11-presenced`, `userspace/x1c11-presence`, `gnome-extension/` and the `presence`
+tools are not derived from another project. The meaning of the sensor reports was worked out by
+recording them on one laptop (`docs/computer-vision-research.ko.md`); no vendor code, firmware
+or documentation is included.
 
 ## Face models (not included, downloaded by `tools/fetch-models.sh`)
 | File | Source | License |

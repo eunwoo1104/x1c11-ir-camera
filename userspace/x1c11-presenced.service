@@ -4,14 +4,13 @@ After=systemd-logind.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/libexec/x1c11-ir/x1c11-presenced
+ExecStart=/usr/local/libexec/x1c11-presence/x1c11-presenced
 SyslogIdentifier=x1c11-presenced
 Restart=on-failure
 RestartSec=15
 RuntimeDirectory=x1c11-presence
 RuntimeDirectoryMode=0755
-# Shared with x1c11-face-authd; only presence.json (the on/off switches) is ours.
-StateDirectory=x1c11-ir
+StateDirectory=x1c11-presence
 StateDirectoryMode=0700
 # Hardening: needs root for /dev/HID-SENSOR-*, /dev/input/event*, enable_sensor and the
 # backlight in /sys, and logind on the system bus (AF_UNIX).

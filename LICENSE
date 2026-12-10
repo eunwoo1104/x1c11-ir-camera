@@ -3,6 +3,7 @@ This repository contains material under more than one license:
   dkms/                 GPL-2.0-only  (Linux kernel code; see dkms/COPYING)
   system/dracut/        MIT           (this file, below)
   tools/, userspace/    MIT           (this file, below)
+  gnome-extension/      MIT           (this file, below)
   models/*.onnx         not included; downloaded by tools/fetch-models.sh
                         (YuNet: MIT, SFace: Apache-2.0; see models/README.md)
 

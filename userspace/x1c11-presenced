@@ -19,24 +19,24 @@
 # connection, answered with one JSON line:
 #   STATUS | ON | OFF | LOCK on|off | DIM on|off | PAUSE <minutes> | RESUME
 # Allowed for root and for the user of the active local session on seat0; refused for
-# remote (SSH) sessions. The switches are kept in /var/lib/x1c11-ir/presence.json.
+# remote (SSH) sessions. The switches are kept in /var/lib/x1c11-presence/state.json.
 # While off, paused, or with both lock and dim off, the sensors are really disabled
 # (enable_sensor=0, devices closed): the chip then reports nothing.
 import glob, json, os, re, select, signal, socket, struct, subprocess, sys, time
 
 CFG = {
-	"PRESENCE_SOCKET": "/run/x1c11-presence/control.sock",
-	"PRESENCE_STATE": "/var/lib/x1c11-ir/presence.json",
+	"SOCKET": "/run/x1c11-presence/control.sock",
+	"STATE": "/var/lib/x1c11-presence/state.json",
 	# The next two are only the defaults until "x1c11-presence lock|dim on|off" is used.
-	"PRESENCE_LOCK": "1",              # 1 = lock the session when the user leaves
-	"PRESENCE_LOCK_DELAY": "10",       # seconds without the user (chip and input) before locking
-	"PRESENCE_LOCK_EXTERNAL": "0",     # 1 = also lock while an external display is connected
-	"PRESENCE_DIM": "0",               # 1 = dim the screen while the user looks away
-	"PRESENCE_DIM_DELAY": "5",         # seconds of looking away (and no input) before dimming
-	"PRESENCE_DIM_PERCENT": "1",       # backlight level while dimmed, percent of maximum
+	"LOCK": "1",              # 1 = lock the session when the user leaves
+	"LOCK_DELAY": "10",       # seconds without the user (chip and input) before locking
+	"LOCK_EXTERNAL": "0",     # 1 = also lock while an external display is connected
+	"DIM": "0",               # 1 = dim the screen while the user looks away
+	"DIM_DELAY": "5",         # seconds of looking away (and no input) before dimming
+	"DIM_PERCENT": "1",       # backlight level while dimmed, percent of maximum
 }
 try:
-	for line in open(os.environ.get("X1C11_IR_CONF", "/etc/x1c11-ir.conf")):
+	for line in open(os.environ.get("X1C11_PRESENCE_CONF", "/etc/x1c11-presence.conf")):
 		line = line.strip()
 		if line and not line.startswith("#") and "=" in line:
 			k, v = line.split("=", 1)
@@ -310,21 +310,21 @@ def suspend_offset():
 class Daemon:
 	def __init__(self, dry):
 		self.dry = dry
-		self.lock_external = CFG["PRESENCE_LOCK_EXTERNAL"] == "1"
-		self.state = {"enabled": True, "lock": CFG["PRESENCE_LOCK"] == "1", "dim": CFG["PRESENCE_DIM"] == "1", "pause_until": 0.0}
+		self.lock_external = CFG["LOCK_EXTERNAL"] == "1"
+		self.state = {"enabled": True, "lock": CFG["LOCK"] == "1", "dim": CFG["DIM"] == "1", "pause_until": 0.0}
 		try:
-			saved = json.load(open(CFG["PRESENCE_STATE"]))
+			saved = json.load(open(CFG["STATE"]))
 			self.state.update({k: type(self.state[k])(saved[k]) for k in self.state if k in saved})
 		except (OSError, ValueError, TypeError):
 			pass
-		self.eng = Engine(lock_delay=float(CFG["PRESENCE_LOCK_DELAY"]), dim_delay=float(CFG["PRESENCE_DIM_DELAY"]))
-		self.backlight = Backlight(int(CFG["PRESENCE_DIM_PERCENT"]))
+		self.eng = Engine(lock_delay=float(CFG["LOCK_DELAY"]), dim_delay=float(CFG["DIM_DELAY"]))
+		self.backlight = Backlight(int(CFG["DIM_PERCENT"]))
 		self.inputs = InputWatch()
 		self.leave = self.avail = self.probe = None
 		self.probe_until = 0.0
 		self.error = None
 
-		path = CFG["PRESENCE_SOCKET"]
+		path = CFG["SOCKET"]
 		os.makedirs(os.path.dirname(path), exist_ok=True)
 		try:
 			os.unlink(path)
@@ -344,7 +344,7 @@ class Daemon:
 		return self.state["enabled"] and (self.state["lock"] or self.state["dim"]) and not self.paused()
 
 	def save(self):
-		path = CFG["PRESENCE_STATE"]
+		path = CFG["STATE"]
 		try:
 			os.makedirs(os.path.dirname(path), exist_ok=True)
 			with open(path + ".tmp", "w") as f:
@@ -541,7 +541,7 @@ class Daemon:
 		self.stop_sensors()
 		self.listener.close()
 		try:
-			os.unlink(CFG["PRESENCE_SOCKET"])
+			os.unlink(CFG["SOCKET"])
 		except OSError:
 			pass
 		log(event="stop")

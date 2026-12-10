@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Decode the raw report files written by tools/dev-presence-probe.sh.
 
     tools/dev-presence-decode.py build/presence-probe-<time> [sensor,sensor,...] [max_lines]

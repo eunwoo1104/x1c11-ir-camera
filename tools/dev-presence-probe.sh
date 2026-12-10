@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # Development probe for the Lattice/Lenovo presence sensors behind Intel ISH
 # (hid_sensor_custom). Enables them, logs every input field twice a second and
 # tells the user by sound when to sit, leave and come back.

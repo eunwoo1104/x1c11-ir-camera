@@ -6,7 +6,7 @@
 import glob, importlib.machinery, importlib.util, os, re, struct, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-os.environ.setdefault("X1C11_IR_CONF", "/nonexistent")
+os.environ.setdefault("X1C11_PRESENCE_CONF", "/nonexistent")
 loader = importlib.machinery.SourceFileLoader("presenced", os.path.join(ROOT, "userspace", "x1c11-presenced"))
 spec = importlib.util.spec_from_loader("presenced", loader)
 presenced = importlib.util.module_from_spec(spec)
