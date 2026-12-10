@@ -1,0 +1,84 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# x1c11-presence: switch the presence auto-lock service (x1c11-presenced) without sudo.
+#   x1c11-presence [status [--json]]   what is switched on and what the chip currently reports
+#   x1c11-presence on | off            everything; off really disables the sensors
+#   x1c11-presence lock on|off         lock the session when you leave
+#   x1c11-presence dim on|off          dim the screen while you look away
+#   x1c11-presence pause <minutes>     sensors off for a while, then back on by itself
+#   x1c11-presence resume              end a pause now
+# Works for root and for the user of the active local session; not over SSH.
+import json, os, socket, sys, time
+
+SOCKET = os.environ.get("X1C11_PRESENCE_SOCKET", "/run/x1c11-presence/control.sock")
+REASONS = {
+	"not-the-active-user": "only the user of the active local session (or root) may do this",
+	"remote-session": "not available from a remote (SSH) session",
+	"bad-command": "unknown command",
+}
+
+
+def ask(line):
+	s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+	s.settimeout(8.0)
+	try:
+		s.connect(SOCKET)
+		s.sendall((line + "\n").encode())
+		data = b""
+		while not data.endswith(b"\n"):
+			chunk = s.recv(4096)
+			if not chunk:
+				break
+			data += chunk
+	except OSError as e:
+		sys.exit(f"x1c11-presence: service not reachable ({e.strerror or e}); is x1c11-presenced running?")
+	finally:
+		s.close()
+	try:
+		return json.loads(data)
+	except ValueError:
+		sys.exit("x1c11-presence: no answer from the service")
+
+
+def describe(st):
+	onoff = lambda b: "on" if b else "off"
+	lines = [f"presence detection: {onoff(st['enabled'])}   (auto-lock {onoff(st['lock'])}, look-away dimming {onoff(st['dim'])})"]
+	if st["pause_until"]:
+		lines.append("paused until " + time.strftime("%H:%M", time.localtime(st["pause_until"])))
+	if st.get("error"):
+		lines.append("sensors: failed (" + st["error"] + "), retrying")
+	elif not st["sensors"]:
+		lines.append("sensors: off")
+	elif st["see"] is False:
+		lines.append("sensors: on, but the chip cannot see (shutter closed or too dark): nothing will be locked")
+	elif st["see"] is None:
+		lines.append("sensors: on, waiting for the first report")
+	elif st["present"] is None:
+		lines.append("sensors: on and watching (the chip reports only changes; none yet)")
+	elif not st["present"]:
+		lines.append("sensors: on, nobody in front of the camera")
+	elif st["away"]:
+		lines.append("sensors: on, you are there but not looking at the screen" + (" (screen dimmed)" if st["dimmed"] else ""))
+	else:
+		lines.append("sensors: on, you are in front of the camera")
+	return "\n".join(lines)
+
+
+def main():
+	args = sys.argv[1:] or ["status"]
+	as_json = "--json" in args
+	args = [a for a in args if a != "--json"]
+	cmd = args[0].lower() if args else "status"
+	if cmd in ("-h", "--help", "help") or cmd not in ("status", "on", "off", "lock", "dim", "pause", "resume") or len(args) > 2:
+		sys.exit("usage: x1c11-presence [status [--json]] | on | off | lock on|off | dim on|off | pause <minutes> | resume")
+	st = ask(" ".join([cmd.upper()] + args[1:]))
+	if as_json:
+		print(json.dumps(st))
+	elif st.get("ok"):
+		print(describe(st))
+	if not st.get("ok"):
+		sys.exit("x1c11-presence: " + REASONS.get(st.get("error"), str(st.get("error"))))
+
+
+if __name__ == "__main__":
+	main()

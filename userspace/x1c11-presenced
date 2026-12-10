@@ -1,0 +1,563 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# x1c11-presenced: presence auto-lock for the ThinkPad X1 Carbon Gen 11 "computer vision"
+# option. The Lattice CrossLink-NX vision chip reports through Intel ISH as HID custom
+# sensors (hid_sensor_custom); this root service enables two of them and reads the
+# reports they push to /dev/HID-SENSOR-2000e1.N.auto:
+#   "Lenovo leave sense"    payload[0] 1 = somebody there, 0 = left; payload[6] 1 = not looking
+#   "Lenovo availability"   payload[0] 1 = the chip can see, 2 = it cannot (shutter closed, dark room)
+#
+# Rules (see docs/computer-vision-research.ko.md for the measurements behind them):
+#   - lock when "there -> left" was reported while the chip could see, and neither the chip
+#     nor keyboard/mouse showed anybody for LOCK_DELAY seconds;
+#   - whenever the chip cannot see (value 2) nothing is done at all: its "left" is not real then;
+#   - optional: dim the screen while somebody is there but not looking at it.
+# Input devices are only opened while a countdown is running, and only to notice that
+# something was pressed or moved; the events themselves are discarded unread.
+#
+# Control socket /run/x1c11-presence/control.sock (client: x1c11-presence), one line per
+# connection, answered with one JSON line:
+#   STATUS | ON | OFF | LOCK on|off | DIM on|off | PAUSE <minutes> | RESUME
+# Allowed for root and for the user of the active local session on seat0; refused for
+# remote (SSH) sessions. The switches are kept in /var/lib/x1c11-ir/presence.json.
+# While off, paused, or with both lock and dim off, the sensors are really disabled
+# (enable_sensor=0, devices closed): the chip then reports nothing.
+import glob, json, os, re, select, signal, socket, struct, subprocess, sys, time
+
+CFG = {
+	"PRESENCE_SOCKET": "/run/x1c11-presence/control.sock",
+	"PRESENCE_STATE": "/var/lib/x1c11-ir/presence.json",
+	# The next two are only the defaults until "x1c11-presence lock|dim on|off" is used.
+	"PRESENCE_LOCK": "1",              # 1 = lock the session when the user leaves
+	"PRESENCE_LOCK_DELAY": "10",       # seconds without the user (chip and input) before locking
+	"PRESENCE_LOCK_EXTERNAL": "0",     # 1 = also lock while an external display is connected
+	"PRESENCE_DIM": "0",               # 1 = dim the screen while the user looks away
+	"PRESENCE_DIM_DELAY": "5",         # seconds of looking away (and no input) before dimming
+	"PRESENCE_DIM_PERCENT": "1",       # backlight level while dimmed, percent of maximum
+}
+try:
+	for line in open(os.environ.get("X1C11_IR_CONF", "/etc/x1c11-ir.conf")):
+		line = line.strip()
+		if line and not line.startswith("#") and "=" in line:
+			k, v = line.split("=", 1)
+			CFG[k.strip()] = v.strip().strip('"')
+except OSError:
+	pass
+
+SYS = "/sys/bus/platform/devices"
+LEAVE_NAME, AVAIL_NAME = "Lenovo leave sense", "Lenovo availability"
+# "Lenovo availability" only reports changes, and after the sensors were switched off and on
+# again it may stay silent although nothing is wrong. The brightness sensor reports the same
+# 1/2 value ten times a second, so it is switched on for a moment to learn the current state.
+PROBE_NAME, PROBE_SECONDS = "Lattice CLNX Brightness Sensor", 6.0
+HEALTH_INTERVAL = 60.0
+
+
+def log(**kv):
+	print(json.dumps(kv), flush=True)
+
+
+class Engine:
+	"""Decides what to do; no I/O, time is passed in, so recordings can be replayed."""
+
+	def __init__(self, lock=True, lock_delay=10.0, dim=False, dim_delay=5.0):
+		self.lock, self.lock_delay = lock, max(3.0, lock_delay)
+		self.dim, self.dim_delay = dim, max(1.0, dim_delay)
+		self.reset()
+
+	def reset(self):
+		self.see = None          # True: chip can see, False: it cannot, None: not known yet
+		self.present = None      # last "somebody there" from the chip; None: nothing reported yet
+		self.away = False        # chip says: there, but not looking at the screen
+		self.left_since = None   # start of a lock countdown
+		self.away_since = None   # start of a dim countdown
+		self.last_input = 0.0
+		self.dimmed, self.dimmed_at = False, 0.0
+
+	def on_avail(self, now, value):
+		if value not in (1, 2):         # 0 while the sensor starts up: nothing learned
+			return
+		see = value == 1
+		if see is not True:
+			self.left_since = None      # a "left" seen just before going blind was not real
+			self.away_since = None
+		self.see = see
+
+	def on_leave(self, now, present, away):
+		if self.see is None:
+			return                      # reports from before the first can-see value are start-up noise
+		present, away = bool(present), bool(away) and bool(present)
+		# The sensor only reports changes and may send nothing after being switched on, so
+		# "left" counts as a transition unless the last thing it said was "left" as well.
+		if self.present is not False and not present and self.see is True:
+			self.left_since = now
+		if present:
+			self.left_since = None
+		if away and not self.away and self.see is True:
+			self.away_since = now
+		if not away:
+			self.away_since = None
+		self.present, self.away = present, away
+
+	def on_input(self, now):
+		self.last_input = now
+
+	def wants_input(self):
+		"""Input devices are only worth watching while a countdown runs or the screen is dimmed."""
+		return self.left_since is not None or (self.dim and self.away_since is not None) or self.dimmed
+
+	def deadline(self):
+		"""Next time poll() could do something, or None."""
+		out = []
+		if self.lock and self.left_since is not None:
+			out.append(max(self.left_since, self.last_input) + self.lock_delay)
+		if self.dim and self.away_since is not None and not self.dimmed:
+			out.append(max(self.away_since, self.last_input) + self.dim_delay)
+		return min(out) if out else None
+
+	def poll(self, now):
+		"""Returns the actions that are due: "undim", "dim", "lock" (in that order)."""
+		actions = []
+		if self.dimmed and (self.away_since is None or self.last_input >= self.dimmed_at):
+			self.dimmed = False
+			actions.append("undim")
+		if (self.dim and not self.dimmed and self.away_since is not None
+				and now - max(self.away_since, self.last_input) >= self.dim_delay):
+			self.dimmed, self.dimmed_at = True, now
+			actions.append("dim")
+		if (self.lock and self.left_since is not None
+				and now - max(self.left_since, self.last_input) >= self.lock_delay):
+			self.left_since = None      # one lock per "there -> left"
+			if self.dimmed:
+				self.dimmed = False
+				actions.append("undim")
+			actions.append("lock")
+		return actions
+
+
+def parse_records(buf):
+	"""Splits complete records off a bytearray: u32 usage, u64 time (ns), u32 length, report."""
+	out = []
+	while len(buf) >= 16:
+		_usage, _ts, length = struct.unpack_from("<IQI", buf, 0)
+		if length > 4096:               # lost sync; drop everything
+			del buf[:]
+			break
+		if len(buf) < 16 + length:
+			break
+		out.append(bytes(buf[16:16 + length]))
+		del buf[:16 + length]
+	return out
+
+
+def pushed_payload(report):
+	"""Payload of a report the sensor sent by itself (event 6); poll answers carry no data."""
+	if len(report) > 26 and report[1] == 6:
+		return report[26:]
+	return None
+
+
+def find_sensor(name):
+	for d in sorted(glob.glob(SYS + "/HID-SENSOR-2000e1.*.auto")):
+		for f in glob.glob(d + "/feature-*-200301"):
+			try:
+				raw = open(os.path.join(f, os.path.basename(f) + "-value")).read().split()
+			except OSError:
+				continue
+			if "".join(chr(int(c)) for c in raw if 31 < int(c) < 127).startswith(name):
+				return os.path.basename(d)
+	return None
+
+
+class Sensor:
+	def __init__(self, name):
+		self.name, self.dev = name, find_sensor(name)
+		if not self.dev:
+			raise RuntimeError(f"sensor not found: {name}")
+		self.buf = bytearray()
+		# The device can be opened once only; EBUSY means another reader is running.
+		self.fd = os.open("/dev/" + self.dev, os.O_RDONLY | os.O_NONBLOCK)
+		self.enable(True)
+
+	def enable(self, on):
+		with open(f"{SYS}/{self.dev}/enable_sensor", "w") as f:
+			f.write("1" if on else "0")
+
+	def enabled(self):
+		try:
+			return open(f"{SYS}/{self.dev}/enable_sensor").read().strip() == "1"
+		except OSError:
+			return False
+
+	def read(self):
+		try:
+			self.buf += os.read(self.fd, 4096)
+		except BlockingIOError:
+			pass
+		return [p for p in map(pushed_payload, parse_records(self.buf)) if p]
+
+	def close(self):
+		try:
+			self.enable(False)
+		except OSError:
+			pass
+		os.close(self.fd)
+
+
+class InputWatch:
+	"""Notices that some input device produced events; never looks at what they were."""
+
+	def __init__(self):
+		self.fds = []
+
+	def open(self):
+		if self.fds:
+			return
+		for path in glob.glob("/dev/input/event*"):
+			try:
+				self.fds.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+			except OSError:
+				pass
+
+	def close(self):
+		for fd in self.fds:
+			os.close(fd)
+		self.fds = []
+
+	def drain(self, fd):
+		try:
+			while os.read(fd, 4096):
+				pass
+		except BlockingIOError:
+			pass
+		except OSError:                 # device went away
+			self.fds.remove(fd)
+			os.close(fd)
+
+
+class Backlight:
+	def __init__(self, percent):
+		dirs = sorted(glob.glob("/sys/class/backlight/*"))
+		self.dir = dirs[0] if dirs else None
+		self.percent, self.saved, self.dim_value = percent, None, None
+
+	def _get(self):
+		return int(open(self.dir + "/brightness").read())
+
+	def _set(self, value):
+		with open(self.dir + "/brightness", "w") as f:
+			f.write(str(value))
+
+	def dim(self):
+		if not self.dir:
+			return
+		cur = self._get()
+		target = max(1, int(open(self.dir + "/max_brightness").read()) * self.percent // 100)
+		if cur > target:
+			self.saved, self.dim_value = cur, target
+			self._set(target)
+
+	def restore(self):
+		# Only undo our own change: if something else moved the brightness meanwhile, keep that.
+		if self.dir and self.saved is not None and self._get() == self.dim_value:
+			self._set(self.saved)
+		self.saved = None
+
+
+def run(*args):
+	try:
+		return subprocess.run(args, capture_output=True, text=True, timeout=5).stdout
+	except (OSError, subprocess.SubprocessError):
+		return ""
+
+
+def active_session():
+	"""{"id", "locked", "uid"} of the user session on seat0, or None (greeter, nobody logged in)."""
+	sid = run("loginctl", "show-seat", "seat0", "-p", "ActiveSession", "--value").strip()
+	if not sid:
+		return None
+	props = dict(l.split("=", 1) for l in run("loginctl", "show-session", sid, "-p", "Class", "-p", "LockedHint", "-p", "User").splitlines() if "=" in l)
+	if props.get("Class") != "user" or not props.get("User", "").isdigit():
+		return None
+	return {"id": sid, "locked": props.get("LockedHint") == "yes", "uid": int(props["User"])}
+
+
+def remote_peer(pid):
+	"""True if the process belongs to a remote (SSH) login session."""
+	try:
+		m = re.search(r"/session-([^/.]+)\.scope", open(f"/proc/{pid}/cgroup").read())
+	except OSError:
+		return True
+	return bool(m) and run("loginctl", "show-session", m.group(1), "-p", "Remote", "--value").strip() != "no"
+
+
+def external_display():
+	for path in glob.glob("/sys/class/drm/card*-*/status"):
+		if "eDP" in path:
+			continue
+		try:
+			if open(path).read().strip() == "connected":
+				return True
+		except OSError:
+			pass
+	return False
+
+
+def suspend_offset():
+	return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
+class Daemon:
+	def __init__(self, dry):
+		self.dry = dry
+		self.lock_external = CFG["PRESENCE_LOCK_EXTERNAL"] == "1"
+		self.state = {"enabled": True, "lock": CFG["PRESENCE_LOCK"] == "1", "dim": CFG["PRESENCE_DIM"] == "1", "pause_until": 0.0}
+		try:
+			saved = json.load(open(CFG["PRESENCE_STATE"]))
+			self.state.update({k: type(self.state[k])(saved[k]) for k in self.state if k in saved})
+		except (OSError, ValueError, TypeError):
+			pass
+		self.eng = Engine(lock_delay=float(CFG["PRESENCE_LOCK_DELAY"]), dim_delay=float(CFG["PRESENCE_DIM_DELAY"]))
+		self.backlight = Backlight(int(CFG["PRESENCE_DIM_PERCENT"]))
+		self.inputs = InputWatch()
+		self.leave = self.avail = self.probe = None
+		self.probe_until = 0.0
+		self.error = None
+
+		path = CFG["PRESENCE_SOCKET"]
+		os.makedirs(os.path.dirname(path), exist_ok=True)
+		try:
+			os.unlink(path)
+		except OSError:
+			pass
+		self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+		self.listener.bind(path)
+		os.chmod(path, 0o666)           # who may do what is decided per connection (SO_PEERCRED)
+		self.listener.listen(8)
+
+	# --- switches ---------------------------------------------------------------------
+	def paused(self):
+		return time.time() < self.state["pause_until"]
+
+	def wanted(self):
+		"""Should the sensors run at all?"""
+		return self.state["enabled"] and (self.state["lock"] or self.state["dim"]) and not self.paused()
+
+	def save(self):
+		path = CFG["PRESENCE_STATE"]
+		try:
+			os.makedirs(os.path.dirname(path), exist_ok=True)
+			with open(path + ".tmp", "w") as f:
+				json.dump(self.state, f)
+			os.replace(path + ".tmp", path)
+		except OSError as e:
+			log(event="state-not-saved", error=str(e))
+
+	def undim(self):
+		if self.eng.dimmed:
+			self.eng.dimmed = False
+			log(event="undim")
+			if not self.dry:
+				self.backlight.restore()
+
+	def stop_probe(self):
+		if self.probe:
+			self.probe.close()
+		self.probe = None
+
+	def stop_sensors(self):
+		self.stop_probe()
+		for s in (self.leave, self.avail):
+			if s:
+				s.close()
+		self.leave = self.avail = None
+		self.undim()
+		self.eng.reset()
+
+	def apply(self):
+		"""Bring sensors and engine in line with the switches."""
+		self.eng.lock, self.eng.dim = self.state["lock"], self.state["dim"]
+		if not self.eng.dim:
+			self.undim()
+		if not self.wanted():
+			if self.leave:
+				log(event="sensors-off")
+			self.stop_sensors()
+			self.error = None
+		elif not self.leave:
+			try:
+				self.leave = Sensor(LEAVE_NAME)
+				self.avail = Sensor(AVAIL_NAME)
+				self.error = None
+				log(event="sensors-on", leave=self.leave.dev, avail=self.avail.dev)
+				try:
+					self.probe, self.probe_until = Sensor(PROBE_NAME), time.monotonic() + PROBE_SECONDS
+				except (OSError, RuntimeError):
+					self.probe = None
+			except (OSError, RuntimeError) as e:
+				# Missing at boot or held by another reader: stay up, try again later.
+				self.stop_sensors()
+				if str(e) != self.error:
+					log(event="sensors-failed", error=str(e))
+				self.error = str(e)
+
+	def status(self):
+		e = self.eng
+		return {"enabled": self.state["enabled"], "lock": self.state["lock"], "dim": self.state["dim"],
+			"pause_until": self.state["pause_until"] if self.paused() else 0,
+			"sensors": bool(self.leave), "see": e.see, "present": e.present, "away": e.away,
+			"dimmed": e.dimmed, "error": self.error}
+
+	# --- control socket ---------------------------------------------------------------
+	def command(self, line):
+		words = line.split()
+		cmd, arg = (words[0].upper() if words else ""), (words[1].lower() if len(words) > 1 else "")
+		if cmd == "STATUS" and not arg:
+			return None
+		if cmd in ("ON", "OFF") and not arg:
+			self.state["enabled"] = cmd == "ON"
+			if cmd == "ON":
+				self.state["pause_until"] = 0.0
+		elif cmd in ("LOCK", "DIM") and arg in ("on", "off"):
+			self.state[cmd.lower()] = arg == "on"
+		elif cmd == "PAUSE" and arg.isdigit() and 1 <= int(arg) <= 1440:
+			self.state["pause_until"] = time.time() + int(arg) * 60
+		elif cmd == "RESUME" and not arg:
+			self.state["pause_until"] = 0.0
+		else:
+			return "bad-command"
+		log(event="command", command=" ".join(words), **self.state)
+		self.save()
+		self.apply()
+		return None
+
+	def serve(self):
+		conn, _ = self.listener.accept()
+		with conn:
+			try:
+				conn.settimeout(1.0)
+				pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+				line = conn.recv(256).decode("ascii", "replace").strip()
+				error = None
+				if uid != 0:
+					session = active_session()
+					if session is None or session["uid"] != uid:
+						error = "not-the-active-user"
+					elif remote_peer(pid):
+						error = "remote-session"
+				if error is None:
+					error = self.command(line)
+				reply = {"ok": False, "error": error} if error else {"ok": True, **self.status()}
+				conn.sendall((json.dumps(reply) + "\n").encode())
+			except (OSError, struct.error):
+				pass
+
+	# --- actions ----------------------------------------------------------------------
+	def act(self, action):
+		if action == "dim":
+			log(event="dim")
+			if not self.dry:
+				self.backlight.dim()
+		elif action == "undim":
+			log(event="undim")
+			if not self.dry:
+				self.backlight.restore()
+		elif action == "lock":
+			session = active_session()
+			if session is None:
+				log(event="lock-skipped", reason="no-user-session")
+			elif session["locked"]:
+				log(event="lock-skipped", reason="already-locked")
+			elif not self.lock_external and external_display():
+				log(event="lock-skipped", reason="external-display")
+			else:
+				log(event="lock", session=session["id"])
+				if not self.dry:
+					run("loginctl", "lock-session", session["id"])
+
+	def loop(self):
+		eng = self.eng
+		self.apply()
+		log(event="start", dry_run=self.dry, lock_delay=eng.lock_delay, dim_delay=eng.dim_delay, **self.state)
+		offset, next_health = suspend_offset(), time.monotonic() + HEALTH_INTERVAL
+		while True:
+			now = time.monotonic()
+			if eng.wants_input():
+				self.inputs.open()
+			else:
+				self.inputs.close()
+			wakes = [next_health, eng.deadline(), self.probe_until if self.probe else None]
+			if self.paused():
+				wakes.append(now + self.state["pause_until"] - time.time() + 0.1)
+			wake = min(x for x in wakes if x is not None)
+			fds = [self.listener.fileno()] + [s.fd for s in (self.leave, self.avail, self.probe) if s] + self.inputs.fds
+			ready, _, _ = select.select(fds, [], [], max(0.0, wake - now))
+			now = time.monotonic()
+
+			resumed = abs(suspend_offset() - offset) > 2.0
+			if resumed or now >= next_health:
+				offset, next_health = suspend_offset(), now + HEALTH_INTERVAL
+				if self.leave and (resumed or not (self.leave.enabled() and self.avail.enabled())):
+					# After a suspend, or when something switched the sensors off: start from
+					# "nothing known" and make the sensors report their state again.
+					log(event="re-enable", reason="resume" if resumed else "disabled")
+					self.stop_sensors()
+			self.apply()                # also ends a pause and retries failed sensors
+			if self.probe and now >= self.probe_until:
+				log(event="probe-timeout")
+				self.stop_probe()
+
+			for fd in ready:
+				if fd == self.listener.fileno():
+					self.serve()
+				elif self.avail and fd == self.avail.fd:
+					for p in self.avail.read():
+						if p[0] in (1, 2) and eng.see is not (p[0] == 1):
+							log(event="avail", value=p[0])
+						eng.on_avail(now, p[0])
+				elif self.probe and fd == self.probe.fd:
+					values = [p[0] for p in self.probe.read() if p[0] in (1, 2)]
+					if values:
+						if eng.see is None:
+							log(event="avail", value=values[-1], source="brightness")
+							eng.on_avail(now, values[-1])
+						self.stop_probe()
+				elif self.leave and fd == self.leave.fd:
+					for p in self.leave.read():
+						if len(p) < 7:
+							continue
+						before = (eng.present, eng.away)
+						eng.on_leave(now, p[0], p[6])
+						if (eng.present, eng.away) != before:
+							log(event="leave", present=p[0], away=p[6], confidence=p[1], see=eng.see)
+				elif fd in self.inputs.fds:
+					self.inputs.drain(fd)
+					eng.on_input(now)
+			for action in eng.poll(now):
+				self.act(action)
+
+	def close(self):
+		self.inputs.close()
+		self.stop_sensors()
+		self.listener.close()
+		try:
+			os.unlink(CFG["PRESENCE_SOCKET"])
+		except OSError:
+			pass
+		log(event="stop")
+
+
+def main():
+	def stop(*_):
+		raise SystemExit(0)
+	signal.signal(signal.SIGTERM, stop)
+	signal.signal(signal.SIGINT, stop)
+	daemon = Daemon(dry="--dry-run" in sys.argv)
+	try:
+		daemon.loop()
+	finally:
+		daemon.close()
+
+
+if __name__ == "__main__":
+	main()

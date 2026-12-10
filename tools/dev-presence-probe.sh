@@ -71,6 +71,10 @@ cleanup() {
     echo "sensors disabled; log: $LOG"
 }
 
+if systemctl is-active --quiet x1c11-presenced.service 2>/dev/null; then
+    echo "x1c11-presenced is running and owns the sensors: sudo systemctl stop x1c11-presenced" >&2
+    exit 1
+fi
 sudo -v || exit 1
 mkdir -p "$(dirname "$LOG")"
 {

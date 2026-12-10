@@ -1,0 +1,7 @@
+{
+  "uuid": "x1c11-presence@x1c11-ir-camera",
+  "name": "X1C11 Presence",
+  "description": "Quick-settings toggle for the presence auto-lock service (x1c11-presenced) of the ThinkPad X1 Carbon Gen 11.",
+  "shell-version": ["50"],
+  "url": "https://github.com/eunwoo1104/x1c11-ir-camera"
+}
