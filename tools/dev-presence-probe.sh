@@ -3,8 +3,10 @@
 # (hid_sensor_custom). Enables them, logs every input field twice a second and
 # tells the user by sound when to sit, leave and come back.
 #
-#   tools/dev-presence-probe.sh [--rgb] [present_s] [away_s] [back_s]     (asks for sudo)
+#   tools/dev-presence-probe.sh [--rgb] [--gaze] [present_s] [away_s] [back_s]     (asks for sudo)
 #
+# --gaze only changes the instructions: stay seated and look at the screen,
+#        look away, look back (to find the attention fields).
 # --rgb  keep the RGB webcam streaming during the run (camera LED on), to see
 #        whether the vision chip only reports while a sensor is powered.
 #
@@ -14,7 +16,16 @@
 # Output: build/presence-probe-<time>.log and .<sensor>.bin (build/ is gitignored).
 set -u
 RGB=0
-if [ "${1:-}" = "--rgb" ]; then RGB=1; shift; fi
+MSG1="STAY in front of the camera"; MSG2="LEAVE the camera's view"; MSG3="COME BACK"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --rgb) RGB=1 ;;
+        --gaze) MSG1="LOOK AT the screen"; MSG2="stay seated, LOOK AWAY from the screen"
+                MSG3="LOOK AT the screen again" ;;
+        *) break ;;
+    esac
+    shift
+done
 PRESENT=${1:-10}; AWAY=${2:-15}; BACK=${3:-10}
 BASE=/sys/bus/platform/devices
 LOG="$(cd "$(dirname "$0")/.." && pwd)/build/presence-probe-$(date +%Y%m%d-%H%M%S).log"
@@ -50,8 +61,12 @@ set_enable() {  # set_enable 0|1
     done
 }
 GST_PID=
+# Readers started in the background ignore Ctrl+C, and the device can only be
+# opened once: a leftover reader makes every later run record nothing.
+kill_readers() { sudo pkill -f '^cat /dev/HID-SENSOR-2000e1' 2>/dev/null; }
 cleanup() {
     [ -n "$GST_PID" ] && kill "$GST_PID" 2>/dev/null
+    kill_readers
     set_enable 0
     echo "sensors disabled; log: $LOG"
 }
@@ -72,6 +87,7 @@ mkdir -p "$(dirname "$LOG")"
 
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+kill_readers
 set_enable 1
 for s in "${sensors[@]}"; do
     n=$(basename "${s%%|*}")
@@ -101,13 +117,13 @@ sample_for() {  # sample_for <phase> <seconds>
     done
 }
 
-echo "[1/3] STAY in front of the camera for ${PRESENT}s (1 beep)"
+echo "[1/3] $MSG1 for ${PRESENT}s (1 beep)"
 beep 1 bell
 sample_for present "$PRESENT"
-echo "[2/3] LEAVE the camera's view for ${AWAY}s (2 beeps)"
+echo "[2/3] $MSG2 for ${AWAY}s (2 beeps)"
 beep 2 bell
 sample_for away "$AWAY"
-echo "[3/3] COME BACK for ${BACK}s (3 beeps)"
+echo "[3/3] $MSG3 for ${BACK}s (3 beeps)"
 beep 3 bell
 sample_for back "$BACK"
 beep 1 complete
