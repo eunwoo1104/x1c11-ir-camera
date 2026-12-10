@@ -28,10 +28,14 @@ CFG = {
 	"MATCH_THRESHOLD": str(irface.MATCH_THRESHOLD),
 	"AUTH_DEADLINE": "4.0",
 	"ENROLL_SAMPLES": "5",
-	# Liveness on raw 10-bit values, emitter on minus off (see REVIEW.md / README.md)
+	# Liveness on raw 10-bit values, emitter on minus off (see README.md)
 	"LV_DFACE": "15.0",
 	"LV_DRATIO": "1.8",
 	"LV_RELSTD": "0.20",
+	# Blink checks per attempt (within AUTH_DEADLINE); a moved head or a glitch gets another try
+	"LV_TRIES": "2",
+	# Face boxes before and after the blink must overlap at least this much (IoU)
+	"LV_MIN_IOU": "0.5",
 }
 try:
 	for line in open(os.environ.get("X1C11_IR_CONF", "/etc/x1c11-ir.conf")):
@@ -45,6 +49,8 @@ except OSError:
 THRESHOLD = float(CFG["MATCH_THRESHOLD"])
 DEADLINE = float(CFG["AUTH_DEADLINE"])
 LV_DFACE, LV_DRATIO, LV_RELSTD = float(CFG["LV_DFACE"]), float(CFG["LV_DRATIO"]), float(CFG["LV_RELSTD"])
+LV_TRIES, LV_MIN_IOU = int(CFG["LV_TRIES"]), float(CFG["LV_MIN_IOU"])
+CLIP = 1000  # 10-bit value treated as saturated
 
 
 def log(**kv):
@@ -135,13 +141,33 @@ def liveness(cam, led, seq, face):
 		return np.mean(acc[-2:], axis=0)
 	led.off(); off = settle(4)
 	led.on(); on = settle(4)
-	x, y, w, h = [max(0, int(v)) for v in face[:4]]
+	# Measure where the face is after the blink; if the head moved, the box from
+	# before the blink would compare face pixels with background pixels.
+	after = ENGINE.detect(np.clip(on, 0, 1023).astype(np.uint16))
+	iou = box_iou(face, after) if after is not None else 0.0
+	x, y, w, h = [max(0, int(v)) for v in (after if after is not None else face)[:4]]
 	d = on - off
 	mask = np.ones(d.shape, bool); mask[y:y + h, x:x + w] = False
+	box_on, box_off = on[y:y + h, x:x + w], off[y:y + h, x:x + w]
 	dface = float(d[y:y + h, x:x + w].mean()); dbg = float(d[mask].mean())
 	relstd = float(d[y:y + h, x:x + w].std() / max(1.0, dface))
-	m = {"dface": round(dface, 1), "dbg": round(dbg, 1), "dratio": round(dface / max(1.0, dbg), 2), "relstd": round(relstd, 2)}
-	return (dface >= LV_DFACE and dface / max(1.0, dbg) >= LV_DRATIO and relstd >= LV_RELSTD), m, seq
+	m = {"dface": round(dface, 1), "dbg": round(dbg, 1), "dratio": round(dface / max(1.0, dbg), 2), "relstd": round(relstd, 2),
+	     # diagnostics: absolute brightness (ambient IR shows up in face_off / bg_off),
+	     # face width in pixels (distance), saturated share, head movement during the blink
+	     "face_on": round(float(box_on.mean()), 1), "face_off": round(float(box_off.mean()), 1),
+	     "bg_off": round(float(off[mask].mean()), 1), "face_w": w,
+	     "clip": round(float((box_on >= CLIP).mean()), 3), "iou": round(iou, 2)}
+	ok = (iou >= LV_MIN_IOU and dface >= LV_DFACE and dface / max(1.0, dbg) >= LV_DRATIO and relstd >= LV_RELSTD)
+	return ok, m, seq
+
+
+def box_iou(a, b):
+	ax, ay, aw, ah = [float(v) for v in a[:4]]
+	bx, by, bw, bh = [float(v) for v in b[:4]]
+	iw = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
+	ih = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+	inter = iw * ih
+	return inter / max(1.0, aw * ah + bw * bh - inter)
 
 
 def session(user, enroll=False, label=""):
@@ -162,7 +188,7 @@ def session(user, enroll=False, label=""):
 			led.on()
 			for _ in range(2):  # frames already exposed without the emitter
 				seq, raw = cam.frame_after(seq)
-			best, frames, samples = -1.0, 0, []
+			best, frames, samples, tries = -1.0, 0, [], []
 			limit = DEADLINE * (2 if enroll else 1)
 			while time.time() - t0 < limit:
 				seq, raw = cam.frame_after(seq)
@@ -176,25 +202,32 @@ def session(user, enroll=False, label=""):
 						samples.append(emb)
 					if len(samples) < int(CFG["ENROLL_SAMPLES"]):
 						continue
-					ok, m, seq = liveness(cam, led, seq, face)
-					info.update(m)
-					if not ok:
-						return False, "liveness-fail", info
-					emb_db = np.vstack([emb_db, np.array(samples)])
-					labels += [label or "ir"] * len(samples)
-					db_save(user, emb_db, labels)
-					info["samples"] = len(emb_db)
-					return True, "enrolled", info
-				sim = max(ENGINE.match(emb, e) for e in emb_db)
-				best = max(best, sim)
-				if sim < THRESHOLD:
-					continue
-				info["similarity"] = round(sim, 3)
-				info["match_ms"] = int((time.time() - t0) * 1000)
+				else:
+					sim = max(ENGINE.match(emb, e) for e in emb_db)
+					best = max(best, sim)
+					if sim < THRESHOLD:
+						continue
+					info["similarity"] = round(sim, 3)
+					info["match_ms"] = int((time.time() - t0) * 1000)
 				ok, m, seq = liveness(cam, led, seq, face)
-				info.update(m)
-				return (True, "ok", info) if ok else (False, "liveness-fail", info)
+				tries.append(m)
+				if not ok:
+					if len(tries) < LV_TRIES:
+						continue        # look again: new detection, new match, new blink
+					info["liveness"] = tries
+					return False, "liveness-fail", info
+				info["liveness"] = tries
+				if not enroll:
+					return True, "ok", info
+				emb_db = np.vstack([emb_db, np.array(samples)])
+				labels += [label or "ir"] * len(samples)
+				db_save(user, emb_db, labels)
+				info["samples"] = len(emb_db)
+				return True, "enrolled", info
 			info.update(frames=frames, best=round(best, 3))
+			if tries:
+				info["liveness"] = tries
+				return False, "liveness-fail", info
 			return False, ("no-face" if best < 0 else "no-match") if not enroll else "no-face", info
 	finally:
 		try:

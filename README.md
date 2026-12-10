@@ -146,6 +146,9 @@ detection, recognition and the whole service session on recorded captures
 (needs `opencv-python-headless==4.10.*` and `numpy`).
 
 ## Changelog
+- userspace: liveness retries once within the deadline (head movement, glitches); the face is
+  re-detected after the blink and must not have moved (IoU); logs now include absolute face and
+  background brightness, face width and saturation for every blink.
 - DKMS 0.1.2: `prepare.sh` skips patches already merged into the kernel source and stops with a clear
   message on conflicts; `tools/rgb-fhd.sh`; fresh-install checklist in this README.
 - DKMS 0.1.1: `ov9234` waits (`-EPROBE_DEFER`) for ipu-bridge's fwnode endpoint instead of

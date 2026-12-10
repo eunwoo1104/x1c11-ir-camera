@@ -70,3 +70,16 @@ authd.db_save("simuser", fake / np.linalg.norm(fake, axis=1, keepdims=True), lab
 FakeLED.off = lambda self: STATE.__setitem__("led", False)
 ok, why, info = authd.session("simuser")
 print(f"other person: ok={ok} result={why} {info}")
+
+# A glitch on the first blink only (emitter stays lit when it should go dark): the
+# first liveness check fails, the retry within the deadline must pass.
+FakeLED.off = lambda self: STATE.__setitem__("led", False)
+os.unlink(authd.db_path("simuser"))
+authd.session("simuser", enroll=True, label="sim")
+calls = {"n": 0}
+def flaky_off(self):
+	calls["n"] += 1
+	STATE["led"] = calls["n"] == 1      # first off() is ignored
+FakeLED.off = flaky_off
+ok, why, info = authd.session("simuser")
+print(f"glitch on first blink: ok={ok} result={why} tries={len(info.get('liveness', []))} ms={info['ms']}")
