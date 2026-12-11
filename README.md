@@ -88,9 +88,14 @@ normal idle lock of the desktop applies. Measurements and report layout:
 [docs/computer-vision-research.ko.md](docs/computer-vision-research.ko.md) (Korean).
 
 ## Security
-- **Not as strong as Windows Hello.** Liveness uses the IR illuminator's reflection, not
-  depth sensing, and does not check that your eyes are open. A phone screen fails (it
-  emits no IR) and a flat print should fail, but treat this as convenience, not a vault.
+- **Not as strong as Windows Hello**, although the hardware is the same 2-D IR camera and
+  illuminator (neither uses depth sensing). The difference is software: Hello uses matching
+  and anti-spoofing models trained on IR images and certified for a false accept rate, and
+  can isolate matching and templates from the OS. Here a general-purpose face model (SFace)
+  runs on IR frames in a root service, liveness is a few hand-written rules on the
+  illuminator's reflection, and nothing checks that your eyes are open. A phone screen fails
+  (it emits no IR) and a flat print should fail, but rejection of prints and of other
+  people's faces has not been measured. Treat this as convenience, not a vault.
 - **It unlocks `sudo`** once `pam-on` is run, the same as fingerprint. Use `pam-off` if
   you don't want that.
 - The camera is not used for SSH sessions, for non-local `PAM_RHOST`, or with the lid closed.
