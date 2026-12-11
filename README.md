@@ -120,16 +120,28 @@ normal idle lock of the desktop applies. Measurements and report layout:
 Requirements: ThinkPad X1 Carbon Gen 11 with a matching camera (see [Which camera option](#which-camera-option)),
 Ubuntu 26.04 and the matching `linux-headers`. The steps below are also the checklist after a fresh install.
 
-**0. RGB webcam first.** The IR side needs the same IPU6 stack. On the tested machine the
-Intel camera HAL came from Lenovo's OEM archive (component `sutton`), the rest from Ubuntu:
+**0. RGB webcam first.** The IR side needs the same IPU6 stack. The Intel camera HAL comes
+from Lenovo's OEM archive (component `sutton`), the rest from Ubuntu:
 ```bash
 sudo apt install ubuntu-oem-keyring
 sudo add-apt-repository "deb http://lenovo.archive.canonical.com/ resolute sutton"
-sudo ubuntu-drivers install                # here: libcamhal-ipu6ep, intel-ipu6-dkms, …
-sudo apt install linux-modules-ipu6-generic-hwe-26.04 v4l2-relayd gstreamer1.0-icamera v4l-utils
+sudo apt install libcamhal-ipu6ep linux-modules-ipu6-generic-hwe-26.04 v4l2-relayd gstreamer1.0-icamera v4l-utils
+sudo reboot
 sudo tools/rgb-fhd.sh                      # optional: 1920x1080 instead of 1280x720 (revert: rgb-fhd.sh revert)
 ```
-Check that the webcam shows a picture before going on.
+- `libcamhal-ipu6ep` is the HAL for this laptop's Raptor Lake IPU6; `libcamhal-ipu6epmtl`
+  (Meteor Lake) is the wrong one. Its install script writes `/etc/modprobe.d/v4l2loopback.conf`
+  and `/etc/v4l2-relayd.d/default.conf` (`VIDEOSRC=icamerasrc …`, label `Intel MIPI Camera`);
+  nothing has to be edited by hand.
+- `linux-modules-ipu6-generic-hwe-26.04` carries the prebuilt `intel-ipu6-psys` for every
+  kernel update. `ubuntu-drivers` also offers `intel-ipu6-dkms`, which builds the same
+  modules again and is not needed.
+- After the reboot `systemctl is-active v4l2-relayd@default` should say `active` and
+  `v4l2-ctl --list-devices` should list `Intel MIPI Camera`.
+
+Check that the webcam shows a picture before going on. This step was reconstructed from the
+tested machine's package history, where it was reached with some detours; it has not been
+replayed on a clean install yet.
 
 **1. Kernel modules.** The repository only carries sources for the kernels listed in
 `dkms/src/`; add yours first if it is missing (no root needed):

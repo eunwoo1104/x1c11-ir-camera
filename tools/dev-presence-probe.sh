@@ -99,7 +99,8 @@ for s in "${sensors[@]}"; do
     sudo timeout $((PRESENT + AWAY + BACK + 8)) cat "/dev/$n" > "${LOG%.log}.$n.bin" 2>/dev/null &
 done
 if [ $RGB -eq 1 ]; then
-    gst-launch-1.0 -q v4l2src device=/dev/video0 ! fakesink >/dev/null 2>&1 &
+    cam=$(grep -l -m1 -x "Intel MIPI Camera" /sys/devices/virtual/video4linux/*/name 2>/dev/null | cut -d/ -f6)
+    gst-launch-1.0 -q v4l2src device="/dev/${cam:-video0}" ! fakesink >/dev/null 2>&1 &
     GST_PID=$!
     echo "# rgb stream on" >> "$LOG"
     sleep 2

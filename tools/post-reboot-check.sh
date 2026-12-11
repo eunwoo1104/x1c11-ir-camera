@@ -23,4 +23,11 @@ echo "== media graph (sensors)"
 media-ctl -p -d /dev/media0 2>/dev/null | grep -E "entity.*(ov|OV)" | sed 's/^/  /'
 echo "== RGB webcam (loopback format only; does not prove frames arrive)"
 systemctl is-active v4l2-relayd@default.service | sed 's/^/  relayd: /'
-v4l2-ctl -d /dev/video0 --get-fmt-video 2>/dev/null | grep Width | sed 's/^/ /'
+# The loopback is found by its label: it is /dev/video0 only if v4l2loopback loaded first.
+cam=$(grep -l -m1 -x "Intel MIPI Camera" /sys/devices/virtual/video4linux/*/name 2>/dev/null | cut -d/ -f6)
+if [ -n "$cam" ]; then
+	echo "  loopback: /dev/$cam"
+	v4l2-ctl -d "/dev/$cam" --get-fmt-video 2>/dev/null | grep Width | sed 's/^/ /'
+else
+	echo "  loopback: no \"Intel MIPI Camera\" device (camera HAL / v4l2-relayd not set up, see README step 0)"
+fi
