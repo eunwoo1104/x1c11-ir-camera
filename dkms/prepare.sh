@@ -10,7 +10,8 @@
 #
 # If there is no snapshot for the kernel, the build fails on purpose: building
 # IPU6 modules from a source tree that does not match the kernel could break the
-# RGB webcam. That kernel then keeps its stock modules (no IR camera).
+# RGB webcam. That kernel then keeps its stock modules (no IR camera). Under DKMS
+# this is not reached: dkms.conf makes DKMS skip such a kernel before PRE_BUILD.
 set -eu
 cd "$(dirname "$0")"
 
