@@ -150,13 +150,18 @@ sudo apt install dkms
 ls dkms/src/; uname -r
 tools/import-ubuntu-src.sh "$(uname -r | sed 's/-generic$//')"   # only if your kernel is not listed
 tools/verify-build.sh                      # no root: proves the snapshot matches your kernel
-sudo tools/dkms-install.sh install
+sudo tools/dkms-install.sh install          # asks about the kernel guard, see below
 ```
+`install` ends with one question: may apt keep installing new kernels on its own (default), or
+should kernel upgrades wait until the modules are verified for the new kernel (the *kernel guard*,
+see [When a new kernel arrives](#when-a-new-kernel-arrives))? `--hold-kernel` / `--no-hold-kernel`
+answer it on the command line; `sudo tools/kernel-upgrade.sh guard on|off` changes it later.
+
 With Secure Boot, the first DKMS install on a fresh system creates a signing key (MOK) and
 asks for a one-time password; at the next boot choose **Enroll MOK** in the blue MOK
 manager and enter it, or the modules will not load. If a patch in `dkms/patches/` has been
-merged into your kernel, `prepare.sh` skips it; if it conflicts, the build stops and that
-kernel keeps its stock modules.
+merged into your kernel, `prepare.sh` skips it; if it conflicts, the build stops. A kernel
+without a snapshot is skipped by DKMS and keeps its stock modules (RGB webcam only).
 **2. Keep IPU6 out of the initramfs**
 ```bash
 sudo install -m644 system/dracut/90-x1c11-no-ipu6.conf /etc/dracut.conf.d/
@@ -214,18 +219,44 @@ GNOME Shell 50; after installing it, log out and in once and run
 `sudo systemctl stop x1c11-presenced; sudo /usr/local/libexec/x1c11-presence/x1c11-presenced --dry-run`.
 
 ## When a new kernel arrives
+The modules are rebuilt from a source snapshot of exactly that kernel, so every new kernel needs a
+new snapshot first. `tools/kernel-upgrade.sh` does the whole upgrade and refuses it when the modules
+would not survive:
 ```bash
-tools/import-ubuntu-src.sh 7.0.0-NN        # pristine source from Ubuntu's linux-source package
-tools/verify-build.sh 7.0.0-NN-generic
-sudo tools/dkms-install.sh remove && sudo tools/dkms-install.sh install
+tools/kernel-upgrade.sh check              # no root: fetch the snapshot, verify the build for the newest kernel in apt
+sudo tools/kernel-upgrade.sh install       # check again, then install that kernel together with the modules
 ```
+`check` downloads the new kernel's headers and stock modules without installing them and runs
+`tools/verify-build.sh` against them: the snapshot must match the stock modules, the patches must
+apply, the three modules must build. That proves the build, not the camera: after the reboot run
+`tools/post-reboot-check.sh`, and pick the previous kernel in GRUB if something is wrong. A new
+snapshot in `dkms/src/` is worth committing.
+
+What happens when apt upgrades on its own depends on the **kernel guard**:
+
+| | guard on | guard off (default) |
+|---|---|---|
+| `apt upgrade`, unattended upgrades | kernel metapackages are held, everything else upgrades | new kernels are installed as usual |
+| new kernel without a snapshot | never installed | installed; DKMS skips it, so no IR camera and no face login on it (fingerprint, password, RGB webcam and presence still work) until `sudo tools/kernel-upgrade.sh install` |
+| kernel security fixes | wait until you run `install` | arrive automatically |
+
+```bash
+sudo tools/kernel-upgrade.sh guard on|off  # apt-mark hold / unhold on the installed linux-*-generic* metapackages
+tools/kernel-upgrade.sh guard              # show the state
+tools/kernel-upgrade.sh notify on|off      # as your user: check once a day, desktop notification when there is something to do
+```
+The notification says either that a kernel is verified and can be installed (repeated daily until
+you do), or that the modules fail on it (once per kernel). It needs the repository to stay where it is.
+
+After changing anything under `dkms/` (new patch, new version): `sudo tools/dkms-install.sh reinstall`.
 
 ## Uninstall
 ```bash
 tools/presence-install.sh extension-remove # panel toggle (as your user)
 sudo tools/presence-install.sh remove --purge   # presence auto-lock service, its state and settings
 sudo tools/face-install.sh remove --purge  # service, PAM entry, enrolled faces
-sudo tools/dkms-install.sh remove          # stock IPU6 modules come back after reboot
+tools/kernel-upgrade.sh notify off         # daily kernel check, if enabled (as your user)
+sudo tools/dkms-install.sh remove          # stock IPU6 modules come back after reboot; releases the kernel guard
 sudo rm /etc/dracut.conf.d/90-x1c11-no-ipu6.conf && sudo dracut -f --regenerate-all
 ```
 
@@ -246,6 +277,11 @@ detection, recognition and the whole service session on recorded captures
 presence sensors, `tools/dev-presenced-sim.py` replays such recordings through the auto-lock rules.
 
 ## Changelog
+- DKMS 0.1.3: a kernel without a source snapshot is skipped instead of failing the kernel package's
+  installation (which left the new kernel without initramfs and boot entry).
+  `tools/kernel-upgrade.sh`: verify a new kernel before installing it, optional kernel guard
+  (held metapackages) and daily desktop notification; `dkms-install.sh reinstall`, and `remove`
+  now also removes older registered versions.
 - userspace: `x1c11-presenced`, presence auto-lock and optional look-away dimming from the vision
   chip's ISH sensors, switched with `x1c11-presence` or a GNOME quick-settings toggle;
   `tools/presence-install.sh`. Settings, state and files are separate from face login.

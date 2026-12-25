@@ -6,10 +6,13 @@
 #  2. Patched build -> all three modules must build; shows what changed.
 #
 # usage: tools/verify-build.sh [kernelver]   (default: running kernel)
+# For a kernel that is not installed (tools/kernel-upgrade.sh check), point X1C11_KDIR at
+# its unpacked headers and X1C11_MODDIR at a directory holding its stock modules.
 set -euo pipefail
 kver=${1:-$(uname -r)}
 root=$(cd "$(dirname "$0")/.." && pwd)
-kdir=/lib/modules/$kver/build
+kdir=${X1C11_KDIR:-/lib/modules/$kver/build}
+moddir=${X1C11_MODDIR:-/lib/modules/$kver}
 [ -d "$kdir" ] || { echo "no headers for $kver ($kdir)" >&2; exit 1; }
 
 out=$root/build/$kver
@@ -24,8 +27,9 @@ srcver() { modinfo -F srcversion "$1"; }
 # Always the kernel's own module. While this package is installed, DKMS moves the
 # originals out of kernel/ into /var/lib/dkms/<pkg>/original_module/.
 stock() {
-	{ find "/lib/modules/$kver/kernel" -name "$1.ko*"
-	  find /var/lib/dkms/x1c11-ir-camera/original_module/"$kver" -name "$1.ko*" ! -name '*.origin' 2>/dev/null
+	{ find "$moddir/kernel" -name "$1.ko*"
+	  # absent until DKMS has installed for this kernel; must not fail the pipeline
+	  find /var/lib/dkms/x1c11-ir-camera/original_module/"$kver" -name "$1.ko*" ! -name '*.origin' 2>/dev/null || true
 	} | head -1
 }
 
