@@ -72,6 +72,10 @@ enum {
 	OV9234_LINK_FREQ_180MHZ_INDEX,
 };
 
+static bool any_module;
+module_param(any_module, bool, 0444);
+MODULE_PARM_DESC(any_module, "Accept camera modules other than 6BF115T2");
+
 struct ov9234_reg {
 	u16 address;
 	u8 val;
@@ -1124,8 +1128,13 @@ static int ov9234_probe(struct i2c_client *client)
 		obj = result.pointer;
 		matches = obj && obj->type == ACPI_TYPE_STRING &&
 			  !strcmp(obj->string.pointer, "6BF115T2");
-		kfree(result.pointer);
+		/* Only 6BF115T2 has been tested; any_module=1 tries others at the user's risk. */
 		if (!matches)
+			dev_warn(&client->dev, "camera module is \"%s\", expected \"6BF115T2\": %s\n",
+				 obj && obj->type == ACPI_TYPE_STRING ? obj->string.pointer : "?",
+				 any_module ? "trying anyway" : "stopping");
+		kfree(result.pointer);
+		if (!matches && !any_module)
 			return -ENODEV;
 	}
 
