@@ -16,6 +16,10 @@ here and is independent of the rest.
 > unlock `sudo`; the optional presence service can lock your session, watches input devices for
 > activity and taps a key on the lock screen. Read [Security](#security) first. No warranty.
 > Not affiliated with Lenovo, Intel, Microsoft or Canonical.
+>
+> **X1 Carbon Gen 10:** the IR camera and the face service also work on one Gen 10 (21CB, Alder
+> Lake IPU6 `8086:465d`, same camera module `6BF115T2`, kernel 7.0.0-56). Presence auto-lock has
+> not been tried there, but its sensors exist and report data.
 
 > **AI-assisted:** this project was built with [Claude Code](https://claude.com/claude-code),
 > Anthropic's AI coding assistant. The review of the upstream project, the DKMS
