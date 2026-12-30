@@ -11,15 +11,11 @@ small patches**, and adds a face-login service that needs only Ubuntu packages. 
 auto-lock (the laptop's "computer vision" feature) is not from that project; it was worked out
 here and is independent of the rest.
 
-> **Status:** works on one machine (21HM, Ubuntu 26.04, kernels 7.0.0-44 and
-> 7.0.0-48). It replaces two IPU6 kernel modules and adds a PAM module that can
+> **Status:** developed and tested on one machine (21HM, Ubuntu 26.04, kernels 7.0.0-44 and
+> 7.0.0-48); one X1 Carbon Gen 10 is [reported to work](#other-machines). It replaces two IPU6 kernel modules and adds a PAM module that can
 > unlock `sudo`; the optional presence service can lock your session, watches input devices for
 > activity and taps a key on the lock screen. Read [Security](#security) first. No warranty.
 > Not affiliated with Lenovo, Intel, Microsoft or Canonical.
->
-> **X1 Carbon Gen 10:** the IR camera and the face service also work on one Gen 10 (21CB, Alder
-> Lake IPU6 `8086:465d`, same camera module `6BF115T2`, kernel 7.0.0-56). Presence auto-lock has
-> not been tried there, but its sensors exist and report data.
 
 > **AI-assisted:** this project was built with [Claude Code](https://claude.com/claude-code),
 > Anthropic's AI coding assistant. The review of the upstream project, the DKMS
@@ -46,6 +42,24 @@ ls /dev/HID-SENSOR-2000e1.*.auto               # sensor-hub custom sensors (need
 ```
 Presence auto-lock needs the vision chip's sensors ("Lenovo leave sense", "Lenovo availability");
 `tools/presence-install.sh install` checks for them and stops if they are missing.
+
+### Other machines
+Reported by users, not tested by the author:
+
+| Machine | Kernel part and IR face login | Presence auto-lock |
+|---|---|---|
+| X1 Carbon Gen 10 (21CB, Alder Lake IPU6 `8086:465d`, camera module `6BF115T2`, kernel 7.0.0-56) | works ([#1](https://github.com/eunwoo1104/x1c11-ir-camera/pull/1)) | not tried; the sensors exist and report data |
+
+The `ov9234` driver binds only to the camera module it was tested with, `6BF115T2` (the ACPI
+`_DDN` of the sensor). With any other module it stops and names the module it found:
+```bash
+journalctl -k -b | grep ov9234     # camera module is "…", expected "6BF115T2": stopping
+```
+To try such a module anyway, set the driver's `any_module` parameter and reboot. Nothing is known
+about other modules; this is at your own risk, and a report of the result is welcome.
+```bash
+echo "options ov9234 any_module=1" | sudo tee /etc/modprobe.d/x1c11-ov9234.conf
+```
 
 ## What works
 | | |
@@ -281,6 +295,9 @@ detection, recognition and the whole service session on recorded captures
 presence sensors, `tools/dev-presenced-sim.py` replays such recordings through the auto-lock rules.
 
 ## Changelog
+- DKMS 0.1.4: `ov9234` logs the camera module's name when it is not `6BF115T2` instead of stopping
+  silently; `any_module=1` tries other modules. X1 Carbon Gen 10 reported working
+  ([#1](https://github.com/eunwoo1104/x1c11-ir-camera/pull/1), by @maxswjeon).
 - DKMS 0.1.3: a kernel without a source snapshot is skipped instead of failing the kernel package's
   installation (which left the new kernel without initramfs and boot entry).
   `tools/kernel-upgrade.sh`: verify a new kernel before installing it, optional kernel guard
